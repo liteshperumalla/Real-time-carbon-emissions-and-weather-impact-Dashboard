@@ -1,0 +1,20 @@
+# Secrets and local configuration
+.env
+*service-account*.json
+*credentials*.json
+tabeau-sync-*.json
+*recovery-codes*.txt
+
+# Python and local tooling
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Generated files and OS metadata
+*.log
+.DS_Store
+
+# Tableau local extracts/backups
+*.hyper
+*.twbr
