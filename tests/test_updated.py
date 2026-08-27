@@ -15,6 +15,7 @@ from updated import (
     main,
     normalise_database_records,
     normalise_dataset,
+    safe_database_error,
     validate_city_record,
     write_database_snapshot,
     write_outputs,
@@ -173,6 +174,14 @@ class ConfigurationAndQualityTests(unittest.TestCase):
 
 
 class RequestLoggingTests(unittest.TestCase):
+    def test_database_error_redacts_connection_password(self):
+        message = safe_database_error(
+            RuntimeError("connection to postgresql://writer:secret-value@db.example.test/postgres failed")
+        )
+
+        self.assertNotIn("secret-value", message)
+        self.assertIn("writer:***@", message)
+
     def test_failed_request_log_does_not_include_query_parameters(self):
         class UnauthorizedResponse:
             status_code = 401
