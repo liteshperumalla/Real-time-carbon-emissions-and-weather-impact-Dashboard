@@ -1,0 +1,231 @@
+import json
+import os
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import pandas as pd
+import requests
+
+from updated import (
+    extract_carbon_data,
+    fetch_from_api,
+    load_regions,
+    main,
+    normalise_database_records,
+    normalise_dataset,
+    validate_city_record,
+    write_database_snapshot,
+    write_outputs,
+)
+
+
+class CarbonDataTests(unittest.TestCase):
+    def test_extracts_nested_regional_response(self):
+        response = {
+            "data": [{
+                "dnoregion": "UKPN London",
+                "data": [{
+                    "from": "2026-08-24T00:00Z",
+                    "intensity": {"forecast": 165, "index": "moderate"},
+                    "generationmix": [{"fuel": "wind", "perc": 6.1}],
+                }],
+            }]
+        }
+
+        result = extract_carbon_data(response)
+
+        self.assertEqual(result["region_name"], "UKPN London")
+        self.assertEqual(result["carbon_intensity"], 165)
+        self.assertEqual(result["carbon_index"], "moderate")
+        self.assertEqual(result["gen_mix_wind"], 6.1)
+
+    def test_extracts_national_response(self):
+        response = {
+            "data": [{
+                "from": "2026-08-24T00:00Z",
+                "intensity": {"actual": 140, "forecast": 145, "index": "low"},
+            }]
+        }
+
+        result = extract_carbon_data(response)
+
+        self.assertEqual(result["region_name"], "National")
+        self.assertEqual(result["carbon_intensity"], 140)
+        self.assertEqual(result["carbon_forecast"], 145)
+
+    def test_rejects_response_without_an_intensity(self):
+        self.assertEqual(extract_carbon_data({"data": [{"data": [{}]}]}), {})
+
+
+class DatasetTests(unittest.TestCase):
+    def test_normalisation_keeps_a_stable_schema(self):
+        data = normalise_dataset(pd.DataFrame([{"city": "London", "temperature": 20}]))
+
+        self.assertEqual(data.loc[0, "city"], "London")
+        self.assertIn("gen_mix_wind", data.columns)
+        self.assertIn("data_collected_at", data.columns)
+
+    def test_latest_snapshot_replaces_old_data_and_history_is_deduplicated(self):
+        with TemporaryDirectory() as directory:
+            latest_file = Path(directory) / "latest.csv"
+            history_file = Path(directory) / "history.csv"
+            pd.DataFrame([{"city": "Old city", "temperature": 1}]).to_csv(latest_file, index=False)
+            snapshot = pd.DataFrame([
+                {"city": "London", "temperature": 20, "collection_run_id": "run-1"},
+                {"city": "Leeds", "temperature": 19, "collection_run_id": "run-1"},
+            ])
+
+            write_outputs(snapshot, latest_file, history_file)
+            write_outputs(snapshot, latest_file, history_file)
+
+            latest = pd.read_csv(latest_file)
+            history = pd.read_csv(history_file)
+            self.assertEqual(latest["city"].tolist(), ["London", "Leeds"])
+            self.assertEqual(len(history), 3)
+            self.assertEqual(history["city"].tolist().count("London"), 1)
+
+    def test_database_records_preserve_schema_and_replace_missing_values(self):
+        records = normalise_database_records(pd.DataFrame([{"city": "London", "temperature": 20}]))
+
+        self.assertEqual(records[0]["city"], "London")
+        self.assertEqual(records[0]["temperature"], 20)
+        self.assertIsNone(records[0]["carbon_intensity"])
+
+    def test_database_writer_runs_schema_and_upserts_all_rows(self):
+        class Cursor:
+            def __init__(self):
+                self.executed = []
+                self.batches = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, query):
+                self.executed.append(query)
+
+            def executemany(self, query, records):
+                self.batches.append((query, list(records)))
+
+        class Connection:
+            def __init__(self):
+                self.cursor_instance = Cursor()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def cursor(self):
+                return self.cursor_instance
+
+        connection = Connection()
+        with TemporaryDirectory() as directory:
+            schema = Path(directory) / "schema.sql"
+            schema.write_text("SELECT 1;", encoding="utf-8")
+            write_database_snapshot(
+                pd.DataFrame([{
+                    "city": "London", "collection_run_id": "ba9a37d0-f70b-49ca-8f43-b92b321e29e8",
+                    "data_collected_at": "2026-08-24T01:16:03+00:00", "temperature": 20,
+                }]),
+                "postgresql://example.invalid/postgres",
+                connect=lambda _: connection,
+                schema_filename=schema,
+                initialize_schema=True,
+            )
+
+        self.assertEqual(connection.cursor_instance.executed, ["SELECT 1;"])
+        self.assertEqual(len(connection.cursor_instance.batches), 2)
+        self.assertEqual(connection.cursor_instance.batches[0][1][0]["city"], "London")
+
+
+class ConfigurationAndQualityTests(unittest.TestCase):
+    def test_default_regions_configuration_is_valid(self):
+        regions = load_regions()
+
+        self.assertEqual(len(regions), 17)
+        self.assertEqual(regions[0], (1, "Inverness"))
+
+    def test_rejects_invalid_data_quality_record(self):
+        errors = validate_city_record({"city": "London", "temperature": 999})
+
+        self.assertIn("invalid temperature", errors)
+        self.assertIn("missing carbon_intensity", errors)
+
+    def test_missing_key_fails_fast_and_writes_a_safe_summary(self):
+        with TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
+            latest = Path(directory) / "latest.csv"
+            history = Path(directory) / "history.csv"
+            summary = Path(directory) / "summary.json"
+
+            self.assertFalse(main(latest, history, summary))
+
+            payload = json.loads(summary.read_text())
+            self.assertEqual(payload["status"], "failed")
+            self.assertEqual(payload["collected_cities"], 0)
+            self.assertFalse(latest.exists())
+            self.assertFalse(history.exists())
+
+
+class RequestLoggingTests(unittest.TestCase):
+    def test_failed_request_log_does_not_include_query_parameters(self):
+        class UnauthorizedResponse:
+            status_code = 401
+
+            def raise_for_status(self):
+                raise requests.HTTPError("401 for https://example.test/weather?appid=secret")
+
+        class Session:
+            def get(self, *args, **kwargs):
+                return UnauthorizedResponse()
+
+        with self.assertLogs(level="ERROR") as logs:
+            self.assertIsNone(fetch_from_api(Session(), "https://example.test/weather", {"appid": "secret"}))
+
+        output = "\n".join(logs.output)
+        self.assertIn("HTTP 401", output)
+        self.assertNotIn("secret", output)
+        self.assertNotIn("appid", output)
+
+
+class ApiRetryTests(unittest.TestCase):
+    def test_retries_transient_failure_with_exponential_backoff(self):
+        class UnavailableResponse:
+            status_code = 503
+
+            def raise_for_status(self):
+                raise requests.HTTPError("service unavailable")
+
+        class SuccessfulResponse:
+            status_code = 200
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"ok": True}
+
+        class Session:
+            def __init__(self):
+                self.responses = [UnavailableResponse(), SuccessfulResponse()]
+
+            def get(self, *args, **kwargs):
+                return self.responses.pop(0)
+
+        delays = []
+        with self.assertLogs(level="WARNING"):
+            result = fetch_from_api(
+                Session(), "https://example.test/status", max_attempts=3, backoff_seconds=0.25, sleep=delays.append
+            )
+
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(delays, [0.25])
+
+
+if __name__ == "__main__":
+    unittest.main()
