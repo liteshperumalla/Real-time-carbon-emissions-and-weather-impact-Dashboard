@@ -4,7 +4,6 @@ import argparse
 import json
 import logging
 import os
-import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -382,14 +381,6 @@ def normalise_database_records(dataframe):
     return normalised.to_dict(orient="records")
 
 
-def safe_database_error(error):
-    """Return a connection error without retaining URI credentials in logs."""
-    message = str(error)
-    message = re.sub(r"(://[^:/\s]+:)[^@\s]+@", r"\1***@", message)
-    message = re.sub(r"(?i)(password\s*=\s*)[^\s,;]+", r"\1***", message)
-    return message
-
-
 def write_database_snapshot(
     snapshot, database_url, connect=None, schema_filename=DEFAULT_DATABASE_SCHEMA_FILE, initialize_schema=False
 ):
@@ -453,9 +444,7 @@ def write_database_snapshot(
                 cursor.executemany(insert_history, database_records)
                 cursor.executemany(upsert_current, database_records)
     except Exception as error:
-        raise RuntimeError(
-            f"Database snapshot write failed: {type(error).__name__}: {safe_database_error(error)}"
-        ) from error
+        raise RuntimeError(f"Database snapshot write failed: {type(error).__name__}") from error
 
 
 def main(
