@@ -55,7 +55,8 @@ SELECT
     payload ->> 'data_quality_status' AS data_quality_status,
     payload ->> 'weather_source' AS weather_source,
     payload ->> 'air_quality_source' AS air_quality_source,
-    payload ->> 'carbon_source' AS carbon_source
+    payload ->> 'carbon_source' AS carbon_source,
+    payload ->> 'carbon_value_type' AS carbon_value_type
 FROM carbon_dashboard.current_city_conditions;
 
 -- Tableau should use this view only. It prevents dashboard readers from

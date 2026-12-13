@@ -15,6 +15,7 @@ from updated import (
     main,
     normalise_database_records,
     normalise_dataset,
+    process_city_data,
     validate_city_record,
     write_database_snapshot,
     write_outputs,
@@ -38,6 +39,7 @@ class CarbonDataTests(unittest.TestCase):
 
         self.assertEqual(result["region_name"], "UKPN London")
         self.assertEqual(result["carbon_intensity"], 165)
+        self.assertEqual(result["carbon_value_type"], "forecast")
         self.assertEqual(result["carbon_index"], "moderate")
         self.assertEqual(result["gen_mix_wind"], 6.1)
 
@@ -54,6 +56,37 @@ class CarbonDataTests(unittest.TestCase):
         self.assertEqual(result["region_name"], "National")
         self.assertEqual(result["carbon_intensity"], 140)
         self.assertEqual(result["carbon_forecast"], 145)
+        self.assertEqual(result["carbon_value_type"], "actual")
+
+    def test_preserves_zero_actual_value(self):
+        result = extract_carbon_data({"data": [{"intensity": {"actual": 0, "forecast": 30}}]})
+
+        self.assertEqual(result["carbon_intensity"], 0)
+        self.assertEqual(result["carbon_value_type"], "actual")
+
+    def test_national_fallback_preserves_both_provenance_fields(self):
+        weather = {
+            "name": "Leeds", "main": {"temp": 12, "humidity": 60},
+            "weather": [{"description": "cloudy"}], "wind": {"speed": 4},
+            "coord": {"lat": 53.8, "lon": -1.55}, "dt": 1_700_000_000,
+        }
+        air = {"list": [{"main": {"aqi": 1}, "components": {}}]}
+        national = {"data": [{
+            "from": "2026-08-24T00:00Z",
+            "intensity": {"forecast": 135, "actual": None, "index": "low"},
+        }]}
+        with (
+            patch("updated.fetch_current_weather", return_value=weather),
+            patch("updated.fetch_air_pollution", return_value=air),
+            patch("updated.fetch_regional_carbon_intensity", return_value=None),
+            patch("updated.fetch_national_carbon_intensity", return_value=national),
+        ):
+            record = process_city_data(None, "Leeds", 5, "test-key", "2026-08-24T00:01Z", "run-1")
+
+        self.assertEqual(record["region_id"], 5)
+        self.assertEqual(record["region_name"], "National (Fallback)")
+        self.assertEqual(record["carbon_source"], "national_fallback")
+        self.assertEqual(record["carbon_value_type"], "forecast")
 
     def test_rejects_response_without_an_intensity(self):
         self.assertEqual(extract_carbon_data({"data": [{"data": [{}]}]}), {})
@@ -92,6 +125,7 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual(records[0]["city"], "London")
         self.assertEqual(records[0]["temperature"], 20)
         self.assertIsNone(records[0]["carbon_intensity"])
+        self.assertIsNone(records[0]["carbon_value_type"])
 
     def test_database_writer_runs_schema_and_upserts_all_rows(self):
         class Cursor:
@@ -150,6 +184,23 @@ class ConfigurationAndQualityTests(unittest.TestCase):
 
         self.assertEqual(len(regions), 17)
         self.assertEqual(regions[0], (1, "Inverness"))
+        self.assertEqual({region for region, _ in regions}, set(range(1, 15)))
+        by_city = {city: region for region, city in regions}
+        self.assertEqual(by_city["Leeds"], by_city["Sheffield"])
+        self.assertEqual(by_city["Glasgow"], by_city["Edinburgh"])
+        self.assertEqual(by_city["Swansea"], by_city["Cardiff"])
+
+    def test_rejects_aggregate_region_and_duplicate_city(self):
+        for rows, message in (
+            ("15,Leeds\n", "grid region ID"),
+            ("5,Leeds\n5, leeds \n", "duplicate cities"),
+        ):
+            with self.subTest(rows=rows), TemporaryDirectory() as directory:
+                regions_file = Path(directory) / "regions.csv"
+                regions_file.write_text(f"region_id,city\n{rows}")
+
+                with self.assertRaisesRegex(RuntimeError, message):
+                    load_regions(regions_file)
 
     def test_rejects_invalid_data_quality_record(self):
         errors = validate_city_record({"city": "London", "temperature": 999})

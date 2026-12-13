@@ -23,7 +23,7 @@ DEFAULT_HISTORY_FILE = "weather_history.csv"
 DEFAULT_SUMMARY_FILE = "refresh_summary.json"
 DEFAULT_REGIONS_FILE = Path(__file__).with_name("regions.csv")
 DEFAULT_DATABASE_SCHEMA_FILE = Path(__file__).with_name("supabase") / "schema.sql"
-SCHEMA_VERSION = "2.0"
+SCHEMA_VERSION = "2.1"
 MAX_API_ATTEMPTS = 3
 RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 
@@ -35,6 +35,7 @@ OUTPUT_COLUMNS = (
     "carbon_index", "air_quality_index", "air_co", "air_no2", "air_o3", "air_so2",
     *(f"gen_mix_{fuel}" for fuel in GENERATION_FUELS), "data_collected_at", "collection_run_id",
     "schema_version", "data_quality_status", "weather_source", "air_quality_source", "carbon_source",
+    "carbon_value_type",
 )
 
 
@@ -50,18 +51,21 @@ def load_regions(filename=DEFAULT_REGIONS_FILE):
     """Load and validate the configurable city-to-carbon-region mapping."""
     try:
         regions = pd.read_csv(filename, dtype={"region_id": "Int64", "city": "string"})
-    except (FileNotFoundError, pd.errors.EmptyDataError) as error:
+    except (OSError, ValueError) as error:
         raise RuntimeError(f"Unable to read regions configuration {filename}: {error}") from error
 
     required_columns = {"region_id", "city"}
-    if set(regions.columns) != required_columns or regions.empty:
-        raise RuntimeError("Regions configuration must contain non-empty region_id and city columns only.")
-    if regions["region_id"].isna().any() or regions["city"].isna().any() or regions["city"].str.strip().eq("").any():
+    if not required_columns.issubset(regions.columns) or regions.empty:
+        raise RuntimeError("Regions configuration must contain non-empty region_id and city columns.")
+    regions["city"] = regions["city"].str.strip()
+    if regions["region_id"].isna().any() or regions["city"].isna().any() or regions["city"].eq("").any():
         raise RuntimeError("Regions configuration contains missing values.")
-    if (regions["region_id"] <= 0).any() or regions["region_id"].duplicated().any() or regions["city"].duplicated().any():
-        raise RuntimeError("Regions configuration contains invalid or duplicate regions.")
+    if not regions["region_id"].between(1, 14).all():
+        raise RuntimeError("Each city must use a NESO grid region ID from 1 to 14.")
+    if regions["city"].str.casefold().duplicated().any():
+        raise RuntimeError("Regions configuration contains duplicate cities.")
 
-    return [(int(row.region_id), str(row.city).strip()) for row in regions.itertuples(index=False)]
+    return [(int(row.region_id), str(row.city)) for row in regions.itertuples(index=False)]
 
 
 def fetch_from_api(session, url, params=None, max_attempts=MAX_API_ATTEMPTS, backoff_seconds=1, sleep=time.sleep):
@@ -129,7 +133,7 @@ def fetch_national_carbon_intensity(session):
 def extract_carbon_data(carbon_api_response):
     """Normalize regional and national Carbon Intensity API response shapes.
 
-    Regional responses wrap the actual observation inside
+    Regional responses wrap the observation inside
     ``data[0]["data"][0]``; national responses expose it at ``data[0]``.
     """
     if not isinstance(carbon_api_response, dict):
@@ -164,6 +168,7 @@ def extract_carbon_data(carbon_api_response):
         "carbon_datetime": observation.get("from"),
         "carbon_intensity": carbon_intensity,
         "carbon_forecast": forecast,
+        "carbon_value_type": "actual" if actual is not None else "forecast",
         "carbon_index": intensity.get("index"),
         **generation_mix,
     }
@@ -201,7 +206,7 @@ def validate_city_record(record):
         "city", "temperature", "weather_description", "humidity", "wind_speed", "weather_datetime",
         "latitude", "longitude", "region_id", "region_name", "carbon_intensity", "carbon_datetime",
         "carbon_index", "air_quality_index", "data_collected_at", "collection_run_id",
-        "weather_source", "air_quality_source", "carbon_source",
+        "weather_source", "air_quality_source", "carbon_source", "carbon_value_type",
     )
     for field in required_fields:
         if record.get(field) is None or record.get(field) == "":
