@@ -12,7 +12,7 @@ The interactive dashboard requires Tableau Cloud access.
 2. Compare city weather in the ranked charts, then use the scatterplot to explore its relationship with carbon intensity. Some cities share a regional carbon value.
 3. Check the dashboard’s freshness banner before interpreting the snapshot. The collection date comes from the last published snapshot. The carbon timestamp is the start of the API’s half-hour interval.
 
-[December 13, 2026 manual refresh](https://github.com/liteshperumalla/Real-time-carbon-emissions-and-weather-impact-Dashboard/actions/runs/49173276045) verified collection for **17 of 17 cities** and the refreshed date in Tableau. The [workflow](.github/workflows/refresh-data.yml) is configured to run every 30 minutes and supports manual dispatch.
+[December 13, 2026 manual refresh](https://github.com/liteshperumalla/Real-time-carbon-emissions-and-weather-impact-Dashboard/actions/runs/49173276045) verified collection for **17 of 17 cities** and the refreshed date in Tableau. The [workflow](.github/workflows/refresh-data.yml) is scheduled for minute 13 and 43 of each UTC hour and supports manual dispatch.
 
 ## From API to dashboard
 
@@ -29,7 +29,7 @@ flowchart LR
     View --> Dashboard["Tableau Cloud"]
 ```
 
-Supabase stores one historical row per city and collection run and one current row per city. The collector writes both tables in one transaction. Temporary API failures get up to three attempts with exponential backoff. If a city fails validation or the database write fails, the previous current snapshot remains available. The local `refresh_summary.json` records status, city counts, failed cities, the schema version, and the run ID.
+Supabase stores one historical row per city and collection run and one current row per city. The collector writes both tables in one transaction. Temporary API failures get up to three attempts with exponential backoff. If a city fails validation or the database write fails, the previous current snapshot remains available.
 
 ## How to read the carbon data
 
@@ -37,6 +37,16 @@ Supabase stores one historical row per city and collection run and one current r
 - **Geography.** The [city mapping](regions.csv) records a representative outward postcode for each city and its NESO region ID. All 17 postcodes were checked against NESO’s lookup on December 13, 2026. The 17 cities cover 14 regions. Leeds and Sheffield share Yorkshire (5), Glasgow and Edinburgh share South Scotland (2), and Swansea and Cardiff share South Wales (7). [NESO postcode lookup](https://carbon-intensity.github.io/api-definitions/#get-regional-postcode-postcode)
 - **Source and value.** `carbon_source` identifies a regional value or national fallback. Schema 2.1 adds `carbon_value_type` to identify an API-reported actual or forecast. When the API supplies both, the collector uses actual for `carbon_intensity` and retains `carbon_forecast` for the same interval. Treat fallback values as national and count shared regional observations once in regional analysis.
 - **Historical comparability.** Pre-2.1 observations have no value-type label. Leeds, Glasgow, and Swansea previously used country-level aggregates, so use the corrected snapshots for historical comparisons involving those cities.
+
+## Historical trends
+
+The read-only `carbon_dashboard.tableau_region_hourly` view provides one row per grid region and UTC hour. It keeps a single value per region and half-hour, prefers an API-reported actual when available, and otherwise uses the most recently collected value. National fallback and past country-level aggregates are excluded. Each hourly value is the average of the available half-hours. Coverage is visible as `observed_intervals` out of two and hours with zero observations have null intensity. The actual, forecast, and unclassified counts describe the values that contributed to each hour.
+
+For a Tableau line chart, use `hour_utc` as a continuous exact datetime, average `carbon_intensity_gco2_per_kwh` on Rows, and filter by `region_name`. Leave missing hours as line breaks and show `observed_intervals` in the tooltip. An hourly average with one interval reflects partial coverage.
+
+## Refresh checks
+
+GitHub Actions runs Python and PostgreSQL tests on pull requests and pushes to `main`. Scheduled and manual refreshes run the same checks before writing to Supabase. Each collection attempt produces a credential-free JSON report with duration, city coverage, failure stage, fallback count, and database publication status. Actions displays the report and retains its JSON artifact for 14 days.
 
 ## Reproduce it
 
@@ -51,6 +61,6 @@ python updated.py
 
 The default local output is `weather_data.csv` (latest snapshot), `weather_history.csv` (run history), and `refresh_summary.json` (attempt status). The tests run without API keys. The optional `--no-history` flag disables local CSV history. Custom region files require `city` and `region_id` columns. The optional postcode column documents how each assignment was verified.
 
-For a hosted run, apply [`supabase/schema.sql`](supabase/schema.sql) with a database administrator account. Use an ingestion credential for the collector and a read-only Tableau account with access to `carbon_dashboard.tableau_current`. Set `DATABASE_URL` with `sslmode=require`, and add `DATABASE_URL` and `OWM_API_KEY` as repository secrets when using GitHub Actions. Apply the updated view to expose `carbon_value_type` to Tableau. A successful run with the schema 2.1 collector populates the field.
+For a hosted run, apply [`supabase/schema.sql`](supabase/schema.sql) with a database administrator account. Use an ingestion credential for the collector. Grant the read-only Tableau account schema usage and SELECT on `carbon_dashboard.tableau_current` and `carbon_dashboard.tableau_region_hourly`. Set `DATABASE_URL` with `sslmode=require`, and add `DATABASE_URL` and `OWM_API_KEY` as repository secrets when using GitHub Actions.
 
 Data sources are [OpenWeatherMap](https://openweathermap.org/api) for weather and air pollution and [NESO’s Carbon Intensity API](https://carbonintensity.org.uk/) for electricity carbon intensity and generation mix.

@@ -59,5 +59,71 @@ SELECT
     payload ->> 'carbon_value_type' AS carbon_value_type
 FROM carbon_dashboard.current_city_conditions;
 
--- Tableau should use this view only. It prevents dashboard readers from
--- altering raw observations and guarantees one current record per city.
+CREATE OR REPLACE VIEW carbon_dashboard.tableau_region_hourly AS
+WITH regions (region_id, region_name) AS (
+    VALUES
+        (1, 'North Scotland'), (2, 'South Scotland'), (3, 'North West England'),
+        (4, 'North East England'), (5, 'Yorkshire'), (6, 'North Wales & Merseyside'),
+        (7, 'South Wales'), (8, 'West Midlands'), (9, 'East Midlands'),
+        (10, 'East England'), (11, 'South West England'), (12, 'South England'),
+        (13, 'London'), (14, 'South East England')
+),
+regional_readings AS (
+    SELECT
+        (payload ->> 'region_id')::integer AS region_id,
+        date_bin(interval '30 minutes', (payload ->> 'carbon_datetime')::timestamptz,
+                 timestamptz '2000-01-01 00:00:00+00') AT TIME ZONE 'UTC' AS interval_utc,
+        (payload ->> 'carbon_intensity')::double precision AS carbon_intensity,
+        COALESCE(payload ->> 'carbon_value_type', 'unclassified') AS value_type,
+        data_collected_at,
+        collection_run_id,
+        city
+    FROM carbon_dashboard.city_observations
+    WHERE payload ->> 'carbon_source' = 'regional'
+      AND payload ->> 'data_quality_status' = 'valid'
+      AND payload ->> 'region_id' IN ('1', '2', '3', '4', '5', '6', '7', '8', '9',
+                                     '10', '11', '12', '13', '14')
+      AND NULLIF(payload ->> 'carbon_datetime', '') IS NOT NULL
+      AND NULLIF(payload ->> 'carbon_intensity', '') IS NOT NULL
+),
+deduplicated AS (
+    SELECT DISTINCT ON (region_id, interval_utc)
+        region_id, interval_utc, carbon_intensity, value_type
+    FROM regional_readings
+    ORDER BY region_id, interval_utc, (value_type = 'actual') DESC,
+             data_collected_at DESC, collection_run_id DESC, city
+),
+hourly AS (
+    SELECT
+        region_id,
+        date_trunc('hour', interval_utc) AS hour_utc,
+        avg(carbon_intensity) AS carbon_intensity_gco2_per_kwh,
+        count(*)::integer AS observed_intervals,
+        (count(*) FILTER (WHERE value_type = 'actual'))::integer AS actual_intervals,
+        (count(*) FILTER (WHERE value_type = 'forecast'))::integer AS forecast_intervals,
+        (count(*) FILTER (WHERE value_type NOT IN ('actual', 'forecast')))::integer AS unclassified_intervals
+    FROM deduplicated
+    GROUP BY 1, 2
+),
+bounds AS (
+    SELECT min(hour_utc) AS first_hour, max(hour_utc) AS last_hour
+    FROM hourly
+)
+SELECT
+    regions.region_id,
+    regions.region_name,
+    hours.hour_utc,
+    hourly.carbon_intensity_gco2_per_kwh,
+    COALESCE(hourly.observed_intervals, 0) AS observed_intervals,
+    2 AS expected_intervals,
+    COALESCE(hourly.actual_intervals, 0) AS actual_intervals,
+    COALESCE(hourly.forecast_intervals, 0) AS forecast_intervals,
+    COALESCE(hourly.unclassified_intervals, 0) AS unclassified_intervals
+FROM bounds
+CROSS JOIN LATERAL generate_series(bounds.first_hour, bounds.last_hour, interval '1 hour') AS hours(hour_utc)
+CROSS JOIN regions
+LEFT JOIN hourly ON hourly.region_id = regions.region_id AND hourly.hour_utc = hours.hour_utc;
+
+-- The named Tableau login gets SELECT on the views only. Apply grants separately
+-- for the reader used by each environment.
+REVOKE ALL ON carbon_dashboard.tableau_region_hourly FROM PUBLIC;

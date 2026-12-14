@@ -363,19 +363,16 @@ def write_outputs(snapshot, latest_filename, history_filename=None):
     write_dataframe_atomically(snapshot, latest_path)
 
 
-def write_refresh_summary(summary_filename, status, expected_cities, collected_cities, failed_cities, run_id, latest_filename):
+def write_refresh_summary(summary_filename, run_id, latest_filename, metrics):
     """Publish a compact, credential-free status artifact for monitoring or Tableau."""
     if not summary_filename:
         return
     write_json_atomically({
-        "status": status,
         "schema_version": SCHEMA_VERSION,
         "run_id": run_id,
         "reported_at": datetime.now(timezone.utc).isoformat(),
-        "expected_cities": expected_cities,
-        "collected_cities": collected_cities,
-        "failed_cities": failed_cities,
         "latest_file": str(latest_filename),
+        **metrics,
     }, summary_filename)
 
 
@@ -462,22 +459,39 @@ def main(
 ):
     """Collect a complete city snapshot and save it only when every city succeeds."""
     run_id = str(uuid4())
+    started_at = datetime.now(timezone.utc)
+    started = time.monotonic()
+    expected_cities = 0
+    all_data = []
+    failed_cities = []
+    database_published = False
+
+    def finish(status, failure_stage=None):
+        write_refresh_summary(summary_filename, run_id, latest_filename, {
+            "status": status,
+            "failure_stage": failure_stage,
+            "started_at": started_at.isoformat(),
+            "duration_seconds": round(time.monotonic() - started, 2),
+            "expected_cities": expected_cities,
+            "collected_cities": len(all_data),
+            "failed_cities": failed_cities,
+            "national_fallback_cities": sum(row["carbon_source"] == "national_fallback" for row in all_data),
+            "database_published": database_published,
+        })
+        return status == "success"
+
     try:
         regions = load_regions(regions_filename)
     except RuntimeError as error:
         logging.error("Refresh summary: regions configuration failed; output unchanged. %s", error)
-        write_refresh_summary(summary_filename, "failed", 0, 0, [], run_id, latest_filename)
-        return False
+        return finish("failed", "configuration")
 
     expected_cities = len(regions)
     try:
         api_key = get_owm_api_key()
     except RuntimeError as error:
         logging.error("Refresh summary: 0/%d cities collected; output unchanged. %s", expected_cities, error)
-        write_refresh_summary(summary_filename, "failed", expected_cities, 0, [], run_id, latest_filename)
-        return False
-    all_data = []
-    failed_cities = []
+        return finish("failed", "authentication")
     collected_at = datetime.now(timezone.utc).isoformat()
 
     with requests.Session() as session:
@@ -485,8 +499,7 @@ def main(
             validate_owm_api_key(session, api_key)
         except RuntimeError as error:
             logging.error("Refresh summary: 0/%d cities collected; output unchanged. %s", expected_cities, error)
-            write_refresh_summary(summary_filename, "failed", expected_cities, 0, [], run_id, latest_filename)
-            return False
+            return finish("failed", "authentication")
 
         for region_id, city_name in regions:
             try:
@@ -505,10 +518,7 @@ def main(
             "Refresh summary: %d/%d cities collected; output unchanged. Failed: %s",
             len(all_data), expected_cities, ", ".join(failed_cities),
         )
-        write_refresh_summary(
-            summary_filename, "failed", expected_cities, len(all_data), failed_cities, run_id, latest_filename
-        )
-        return False
+        return finish("failed", "collection")
 
     snapshot = normalise_dataset(pd.DataFrame(all_data))
     database_url = database_url or os.environ.get("DATABASE_URL")
@@ -519,14 +529,15 @@ def main(
                 database_url,
                 initialize_schema=initialize_database_schema,
             )
+            database_published = True
         except RuntimeError as error:
             logging.error("Refresh summary: database write failed; local output unchanged. %s", error)
-            write_refresh_summary(
-                summary_filename, "failed", expected_cities, len(snapshot), [], run_id, latest_filename
-            )
-            return False
-    write_outputs(snapshot, latest_filename, history_filename)
-    write_refresh_summary(summary_filename, "success", expected_cities, len(snapshot), [], run_id, latest_filename)
+            return finish("failed", "database")
+    try:
+        write_outputs(snapshot, latest_filename, history_filename)
+    except OSError as error:
+        logging.error("Refresh summary: local output could not be saved. %s", type(error).__name__)
+        return finish("failed", "local_output")
     logging.info(
         "Refresh summary: %d/%d cities collected; latest snapshot saved to %s%s.",
         len(snapshot),
@@ -534,7 +545,7 @@ def main(
         latest_filename,
         f"; history appended to {history_filename}" if history_filename else "",
     )
-    return True
+    return finish("success")
 
 
 def parse_args():

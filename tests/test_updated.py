@@ -218,9 +218,42 @@ class ConfigurationAndQualityTests(unittest.TestCase):
 
             payload = json.loads(summary.read_text())
             self.assertEqual(payload["status"], "failed")
+            self.assertEqual(payload["failure_stage"], "authentication")
             self.assertEqual(payload["collected_cities"], 0)
+            self.assertEqual(payload["national_fallback_cities"], 0)
+            self.assertFalse(payload["database_published"])
+            self.assertGreaterEqual(payload["duration_seconds"], 0)
             self.assertFalse(latest.exists())
             self.assertFalse(history.exists())
+
+    def test_refresh_report_distinguishes_collection_from_a_database_failure(self):
+        for database_failed in (False, True):
+            with (
+                self.subTest(database_failed=database_failed),
+                TemporaryDirectory() as directory,
+                patch("updated.load_regions", return_value=[(5, "Leeds")]),
+                patch("updated.get_owm_api_key", return_value="test-key"),
+                patch("updated.validate_owm_api_key"),
+                patch("updated.process_city_data", return_value={"city": "Leeds", "carbon_source": "national_fallback"}),
+                patch("updated.time.sleep"),
+                patch("updated.write_database_snapshot", side_effect=RuntimeError("test") if database_failed else None),
+            ):
+                latest = Path(directory) / "latest.csv"
+                summary = Path(directory) / "summary.json"
+                latest.write_text("previous snapshot")
+
+                self.assertEqual(
+                    main(latest, None, summary, database_url="postgresql://example.invalid/postgres"),
+                    not database_failed,
+                )
+
+                report = json.loads(summary.read_text())
+                self.assertEqual(report["national_fallback_cities"], 1)
+                self.assertEqual(report["collected_cities"], 1)
+                self.assertEqual(report["database_published"], not database_failed)
+                self.assertEqual(report["failure_stage"], "database" if database_failed else None)
+                if database_failed:
+                    self.assertEqual(latest.read_text(), "previous snapshot")
 
 
 class RequestLoggingTests(unittest.TestCase):

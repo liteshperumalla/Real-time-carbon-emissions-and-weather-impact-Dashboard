@@ -1,29 +1,101 @@
 name: Refresh carbon and weather data
 
 on:
+  pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "13,43 * * * *"
 
 permissions:
   contents: read
 
-concurrency:
-  group: carbon-weather-refresh
-  cancel-in-progress: false
-
 jobs:
-  collect:
+  test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: test-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
-      - run: pip install -r requirements.txt
-      - run: python updated.py --no-history
+      - run: python -m pip install -r requirements.txt
+      - name: Run Python tests
+        run: python -m unittest discover -s tests -v
+      - name: Run PostgreSQL tests
+        run: psql -h localhost -U postgres -d postgres -X -v ON_ERROR_STOP=1 -f supabase/schema.sql -f tests/test_region_history.sql
+        env:
+          PGPASSWORD: test-only
+
+  collect:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: carbon-weather-refresh
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Collect and publish
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "::error::The DATABASE_URL repository secret is required for a hosted refresh."
+            exit 1
+          fi
+          python updated.py --no-history --summary-file "$RUNNER_TEMP/refresh_summary.json"
         env:
           OWM_API_KEY: ${{ secrets.OWM_API_KEY }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      - name: Report refresh metrics
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          report_path = Path(os.environ["RUNNER_TEMP"]) / "refresh_summary.json"
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## Carbon and weather refresh\n\n")
+              summary.write(f"- Trigger: {os.environ['GITHUB_EVENT_NAME']}\n")
+              if report_path.is_file():
+                  report = json.loads(report_path.read_text(encoding="utf-8"))
+                  summary.write(f"- Status: {report['status']}\n")
+                  summary.write(f"- Run ID: `{report['run_id']}`\n")
+                  summary.write(f"- Duration: {report['duration_seconds']} s\n")
+                  summary.write(f"- Cities collected: {report['collected_cities']}/{report['expected_cities']}\n")
+                  summary.write(f"- National fallback cities: {report['national_fallback_cities']}\n")
+                  summary.write(f"- Published to database: {report['database_published']}\n")
+                  if report["failure_stage"]:
+                      summary.write(f"- Failure stage: {report['failure_stage']}\n")
+              else:
+                  summary.write("- The refresh ended before the collector produced a report. See the job steps.\n")
+          PY
+      - name: Retain refresh report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: refresh-summary
+          path: ${{ runner.temp }}/refresh_summary.json
+          if-no-files-found: ignore
+          retention-days: 14
