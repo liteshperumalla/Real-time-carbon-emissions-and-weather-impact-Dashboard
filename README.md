@@ -1,18 +1,18 @@
 # UK Carbon & Weather Dashboard
 
-Compare local weather and air quality with the electricity carbon intensity of the grid serving 17 cities across Great Britain. A Python collector joins two public APIs, validates each city, and publishes complete snapshots to Supabase for a live Tableau Cloud connection.
+Compare local weather and air quality with electricity carbon intensity across **17 cities and 14 grid regions** in Great Britain. A Python collector joins data from two public APIs, validates each city, and publishes complete snapshots to Supabase for a live Tableau Cloud dashboard.
 
-[Open the dashboard in Tableau Cloud](https://10ax.online.tableau.com/#/site/liteshperumallaattableau/views/RealtimeCarbonEmissionsDashboard/Realtime_Carbon_Emissions) · [View refresh runs](https://github.com/liteshperumalla/Real-time-carbon-emissions-and-weather-impact-Dashboard/actions/workflows/refresh-data.yml)
+![Tableau dashboard overview showing the freshness banner, regional carbon intensity map, ranked city temperatures, and the carbon intensity versus temperature scatterplot](docs/dashboard-preview.jpg)
 
-The interactive dashboard requires Tableau Cloud access.
+*Dashboard snapshot from December 16, 2026.*
+
+The interactive views require Tableau Cloud access. [Open the dashboard](https://10ax.online.tableau.com/#/site/liteshperumallaattableau/views/RealtimeCarbonEmissionsDashboard/Realtime_Carbon_Emissions) · [Explore regional history](https://10ax.online.tableau.com/#/site/liteshperumallaattableau/views/RealtimeCarbonEmissionsDashboard/Regionalcarbonintensityovertime)
 
 ## 60-second walkthrough
 
 1. Find a city on the carbon intensity map. Values are expressed in **gCO₂/kWh**.
 2. Compare city weather in the ranked charts, then use the scatterplot to explore its relationship with carbon intensity. Some cities share a regional carbon value.
-3. Check the dashboard’s freshness banner before interpreting the snapshot. The collection date comes from the last published snapshot. The carbon timestamp is the start of the API’s half-hour interval.
-
-[December 13, 2026 manual refresh](https://github.com/liteshperumalla/Real-time-carbon-emissions-and-weather-impact-Dashboard/actions/runs/49173276045) verified collection for **17 of 17 cities** and the refreshed date in Tableau. The [workflow](.github/workflows/refresh-data.yml) is scheduled for minute 13 and 43 of each UTC hour and supports manual dispatch.
+3. Check the dashboard’s freshness banner, then open **Regional carbon intensity over time** and select a grid region. Hover over a point to see its UTC hour and half-hour coverage.
 
 ## From API to dashboard
 
@@ -25,7 +25,7 @@ flowchart LR
     Check -->|Yes| DB["Supabase PostgreSQL<br/>Current snapshot + run history"]
     Check -->|Yes| CSV["Local CSV + status JSON"]
     Check -->|No| Keep["Record failure<br/>Retain the last good snapshot"]
-    DB --> View["Typed read-only Tableau view"]
+    DB --> View["Read-only current and hourly views"]
     View --> Dashboard["Tableau Cloud"]
 ```
 
@@ -42,11 +42,13 @@ Supabase stores one historical row per city and collection run and one current r
 
 The read-only `carbon_dashboard.tableau_region_hourly` view provides one row per grid region and UTC hour. It keeps a single value per region and half-hour, prefers an API-reported actual when available, and otherwise uses the most recently collected value. National fallback and past country-level aggregates are excluded. Each hourly value is the average of the available half-hours. Coverage is visible as `observed_intervals` out of two and hours with zero observations have null intensity. The actual, forecast, and unclassified counts describe the values that contributed to each hour.
 
-For a Tableau line chart, use `hour_utc` as a continuous exact datetime, average `carbon_intensity_gco2_per_kwh` on Rows, and filter by `region_name`. Leave missing hours as line breaks and show `observed_intervals` in the tooltip. An hourly average with one interval reflects partial coverage.
+The Tableau view lets you select one grid region at a time. Blank periods indicate missing observations. An hour with one of its two half-hour readings has partial coverage, shown in the tooltip. [Open the regional history worksheet](https://10ax.online.tableau.com/#/site/liteshperumallaattableau/views/RealtimeCarbonEmissionsDashboard/Regionalcarbonintensityovertime)
 
 ## Refresh checks
 
 GitHub Actions runs Python and PostgreSQL tests on pull requests and pushes to `main`. Scheduled and manual refreshes run the same checks before writing to Supabase. Each collection attempt produces a credential-free JSON report with duration, city coverage, failure stage, fallback count, and database publication status. Actions displays the report and retains its JSON artifact for 14 days.
+
+The pipeline is scheduled every 30 minutes, at minutes 13 and 43 UTC. Run times can vary, so use the dashboard’s freshness banner to check the displayed snapshot. A verified December 16, 2026 scheduled run passed both test suites and published **17 of 17 cities** in **30.22 seconds** with zero national fallbacks. [Scheduled run and refresh report](https://github.com/liteshperumalla/Real-time-carbon-emissions-and-weather-impact-Dashboard/actions/runs/49942976809) · [All refresh runs](https://github.com/liteshperumalla/Real-time-carbon-emissions-and-weather-impact-Dashboard/actions/workflows/refresh-data.yml)
 
 ## Reproduce it
 
@@ -62,5 +64,7 @@ python updated.py
 The default local output is `weather_data.csv` (latest snapshot), `weather_history.csv` (run history), and `refresh_summary.json` (attempt status). The tests run without API keys. The optional `--no-history` flag disables local CSV history. Custom region files require `city` and `region_id` columns. The optional postcode column documents how each assignment was verified.
 
 For a hosted run, apply [`supabase/schema.sql`](supabase/schema.sql) with a database administrator account. Use an ingestion credential for the collector. Grant the read-only Tableau account schema usage and SELECT on `carbon_dashboard.tableau_current` and `carbon_dashboard.tableau_region_hourly`. Set `DATABASE_URL` with `sslmode=require`, and add `DATABASE_URL` and `OWM_API_KEY` as repository secrets when using GitHub Actions.
+
+The [original Tableau workbook](<Real time Carbon Emissions and Weather Impact Dashboard.twbx>) is the earlier project version, before the Supabase connection and regional history worksheet.
 
 Data sources are [OpenWeatherMap](https://openweathermap.org/api) for weather and air pollution and [NESO’s Carbon Intensity API](https://carbonintensity.org.uk/) for electricity carbon intensity and generation mix.
