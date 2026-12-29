@@ -5,7 +5,7 @@ import json
 import logging
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
@@ -18,12 +18,23 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 
 OWM_BASE_URL = "https://api.openweathermap.org/data/2.5"
 CI_BASE_URL = "https://api.carbonintensity.org.uk"
+PORTAL_URL = "https://api.neso.energy/api/3/action/datastore_search"
+PORTAL_RESOURCE_ID = "c16b0e19-c02a-44a8-ba05-4db2c0545a2a"
+# The portal uses column names instead of the Carbon Intensity API's region IDs.
+PORTAL_REGIONS = {
+    1: "North Scotland", 2: "South Scotland", 3: "North West England",
+    4: "North East England", 5: "Yorkshire", 6: "North Wales and Merseyside",
+    7: "South Wales", 8: "West Midlands", 9: "East Midlands", 10: "East England",
+    11: "South West England", 12: "South England", 13: "London", 14: "South East England",
+}
+HALF_HOUR = timedelta(minutes=30)
+RECOVERY_INTERVALS = 48
 DEFAULT_LATEST_FILE = "weather_data.csv"
 DEFAULT_HISTORY_FILE = "weather_history.csv"
 DEFAULT_SUMMARY_FILE = "refresh_summary.json"
 DEFAULT_REGIONS_FILE = Path(__file__).with_name("regions.csv")
 DEFAULT_DATABASE_SCHEMA_FILE = Path(__file__).with_name("supabase") / "schema.sql"
-SCHEMA_VERSION = "2.1"
+SCHEMA_VERSION = "2.2"
 MAX_API_ATTEMPTS = 3
 RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 
@@ -35,7 +46,7 @@ OUTPUT_COLUMNS = (
     "carbon_index", "air_quality_index", "air_co", "air_no2", "air_o3", "air_so2",
     *(f"gen_mix_{fuel}" for fuel in GENERATION_FUELS), "data_collected_at", "collection_run_id",
     "schema_version", "data_quality_status", "weather_source", "air_quality_source", "carbon_source",
-    "carbon_value_type",
+    "carbon_value_type", "carbon_feed",
 )
 
 
@@ -158,9 +169,10 @@ def extract_carbon_data(carbon_api_response):
         return {}
 
     region_name = wrapper.get("dnoregion") or wrapper.get("shortname") or "National"
+    mix = observation.get("generationmix")
     generation_mix = {
         f"gen_mix_{item['fuel']}": item.get("perc")
-        for item in observation.get("generationmix", [])
+        for item in (mix if isinstance(mix, list) else [])
         if isinstance(item, dict) and item.get("fuel")
     }
     return {
@@ -172,6 +184,117 @@ def extract_carbon_data(carbon_api_response):
         "carbon_index": intensity.get("index"),
         **generation_mix,
     }
+
+
+def valid_intensity(value):
+    return type(value) in (int, float) and 0 <= value <= 2_000
+
+
+def current_carbon(response, now):
+    """Accept a current or recently completed UTC half-hour from the API."""
+    reading = extract_carbon_data(response)
+    if not valid_intensity(reading.get("carbon_intensity")) or not reading.get("carbon_index"):
+        return None
+    try:
+        start = datetime.fromisoformat(reading["carbon_datetime"])
+    except (TypeError, ValueError):
+        return None
+    if start.tzinfo is None or not timedelta() <= now - start <= 2 * HALF_HOUR:
+        return None
+    if start.minute % 30 or start.second or start.microsecond:
+        return None
+    reading["carbon_datetime"] = start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    return reading
+
+
+def fetch_bulk_carbon(session, region_ids, now):
+    """Read all configured regions from a single interval, excluding country aggregates."""
+    response = fetch_from_api(session, f"{CI_BASE_URL}/regional")
+    intervals = response.get("data") if isinstance(response, dict) else None
+    if not isinstance(intervals, list) or not intervals or not isinstance(intervals[0], dict):
+        return {}
+    interval = intervals[0]
+    readings = {}
+    regions = interval.get("regions")
+    if not isinstance(regions, list):
+        return {}
+    for region in regions:
+        if not isinstance(region, dict) or type(region.get("regionid")) is not int or region["regionid"] not in region_ids:
+            continue
+        reading = current_carbon({"data": [{**region, "from": interval.get("from")}]}, now)
+        if reading and reading["region_name"] != "National":
+            readings[region["regionid"]] = {**reading, "carbon_feed": "neso_bulk", "carbon_source": "regional"}
+    return readings
+
+
+def fetch_portal_forecasts(session, region_ids, now, intervals):
+    """Request exact completed UTC slots. The portal also publishes future forecasts."""
+    boundary = now.replace(minute=now.minute // 30 * 30, second=0, microsecond=0)
+    slots = {
+        (boundary - HALF_HOUR * i).strftime("%Y-%m-%dT%H:%M:%S"): boundary - HALF_HOUR * i
+        for i in range(1, intervals + 1)
+    }
+    response = fetch_from_api(session, PORTAL_URL, {
+        "resource_id": PORTAL_RESOURCE_ID,
+        "filters": json.dumps({"datetime": list(slots)}, separators=(",", ":")),
+        "limit": len(slots),
+    })
+    result = response.get("result") if isinstance(response, dict) and response.get("success") else None
+    records = result.get("records") if isinstance(result, dict) else None
+    if not isinstance(records, list):
+        logging.warning("NESO Data Portal forecasts unavailable.")
+        return {}
+    forecasts = {}
+    for record in records:
+        if not isinstance(record, dict) or not isinstance(record.get("datetime"), str) or record["datetime"] not in slots:
+            continue
+        start = slots[record["datetime"]]
+        for region_id in region_ids:
+            value = record.get(PORTAL_REGIONS[region_id])
+            if valid_intensity(value):
+                forecasts[region_id, start] = value
+    return forecasts
+
+
+def fetch_carbon_snapshot(session, region_ids, now, recover_history=False):
+    """Resolve each region once, sharing both successes and failures across cities."""
+    readings = fetch_bulk_carbon(session, region_ids, now)
+    missing = region_ids - readings.keys()
+    forecasts = {}
+    if missing or recover_history:
+        forecasts = fetch_portal_forecasts(session, region_ids, now, RECOVERY_INTERVALS if recover_history else 2)
+
+    # Match the bulk interval when only some regions are missing.
+    if readings:
+        target = datetime.fromisoformat(next(iter(readings.values()))["carbon_datetime"])
+    else:
+        target = max((start for _, start in forecasts if now - start <= 2 * HALF_HOUR), default=None)
+    for region_id in sorted(missing):
+        value = forecasts.get((region_id, target))
+        if value is not None:
+            readings[region_id] = {
+                "region_name": PORTAL_REGIONS[region_id],
+                "carbon_datetime": target.strftime("%Y-%m-%dT%H:%MZ"),
+                "carbon_intensity": value, "carbon_forecast": value, "carbon_value_type": "forecast",
+                "carbon_source": "regional", "carbon_feed": "neso_portal",
+            }
+            continue
+        response = fetch_regional_carbon_intensity(session, region_id)
+        reading = current_carbon(response, now)
+        if reading and response["data"][0].get("regionid") == region_id:
+            readings[region_id] = {**reading, "carbon_source": "regional", "carbon_feed": "neso_region"}
+
+    missing = region_ids - readings.keys()
+    if missing:
+        national = current_carbon(fetch_national_carbon_intensity(session), now)
+        if national:
+            logging.warning("Using national carbon data for regions %s.", sorted(missing))
+            for region_id in missing:
+                readings[region_id] = {
+                    **national, "region_name": "National (Fallback)",
+                    "carbon_source": "national_fallback", "carbon_feed": "neso_national",
+                }
+    return readings, forecasts
 
 
 def extract_weather_data(weather_data, city):
@@ -205,9 +328,11 @@ def validate_city_record(record):
     required_fields = (
         "city", "temperature", "weather_description", "humidity", "wind_speed", "weather_datetime",
         "latitude", "longitude", "region_id", "region_name", "carbon_intensity", "carbon_datetime",
-        "carbon_index", "air_quality_index", "data_collected_at", "collection_run_id",
+        "air_quality_index", "data_collected_at", "collection_run_id",
         "weather_source", "air_quality_source", "carbon_source", "carbon_value_type",
     )
+    if record.get("carbon_feed") != "neso_portal":
+        required_fields += ("carbon_index",)
     for field in required_fields:
         if record.get(field) is None or record.get(field) == "":
             errors.append(f"missing {field}")
@@ -237,7 +362,7 @@ def validate_city_record(record):
     return errors
 
 
-def process_city_data(session, city, region_id, api_key, collected_at, run_id):
+def process_city_data(session, city, region_id, api_key, collected_at, run_id, carbon_by_region=None):
     """Fetch and combine data for a single city."""
     weather_info = extract_weather_data(fetch_current_weather(session, city, api_key), city)
     if not weather_info:
@@ -257,16 +382,12 @@ def process_city_data(session, city, region_id, api_key, collected_at, run_id):
             "air_quality_source": "OpenWeatherMap",
         })
 
-    carbon_info = extract_carbon_data(fetch_regional_carbon_intensity(session, region_id))
-    carbon_source = "regional"
+    if carbon_by_region is None:
+        carbon_by_region, _ = fetch_carbon_snapshot(session, {region_id}, datetime.fromisoformat(collected_at))
+    carbon_info = carbon_by_region.get(region_id)
     if not carbon_info:
-        logging.warning("Regional carbon data unavailable for %s; using national data.", city)
-        carbon_info = extract_carbon_data(fetch_national_carbon_intensity(session))
-        if not carbon_info:
-            logging.warning("Carbon data unavailable for %s; skipping city.", city)
-            return None
-        carbon_info["region_name"] = "National (Fallback)"
-        carbon_source = "national_fallback"
+        logging.warning("Carbon data unavailable for %s; skipping city.", city)
+        return None
 
     record = {
         **weather_info,
@@ -276,7 +397,6 @@ def process_city_data(session, city, region_id, api_key, collected_at, run_id):
         "collection_run_id": run_id,
         "schema_version": SCHEMA_VERSION,
         "data_quality_status": "valid",
-        "carbon_source": carbon_source,
     }
     validation_errors = validate_city_record(record)
     if validation_errors:
@@ -383,8 +503,43 @@ def normalise_database_records(dataframe):
     return normalised.to_dict(orient="records")
 
 
+def insert_missing_forecasts(cursor, forecasts):
+    """Fill gaps only, including when a retry overlaps a previous recovery window."""
+    starts = [start for _, start in forecasts]
+    cursor.execute("""
+        SELECT (payload ->> 'region_id')::integer,
+               date_bin(interval '30 minutes', (payload ->> 'carbon_datetime')::timestamptz,
+                        timestamptz '2000-01-01 00:00:00+00')
+        FROM carbon_dashboard.city_observations
+        WHERE payload ->> 'carbon_source' = 'regional'
+          AND payload ->> 'data_quality_status' = 'valid'
+          AND payload ->> 'region_id' IN ('1', '2', '3', '4', '5', '6', '7', '8', '9',
+                                         '10', '11', '12', '13', '14')
+          AND NULLIF(payload ->> 'carbon_datetime', '') IS NOT NULL
+          AND NULLIF(payload ->> 'carbon_intensity', '') IS NOT NULL
+          AND data_collected_at >= %s
+        UNION
+        SELECT region_id, interval_start FROM carbon_dashboard.regional_forecasts
+        WHERE interval_start BETWEEN %s AND %s
+    """, (min(starts), min(starts), max(starts)))
+    existing = set(cursor.fetchall())
+    missing = [
+        (region_id, start, value)
+        for (region_id, start), value in forecasts.items()
+        if (region_id, start) not in existing
+    ]
+    if not missing:
+        return 0
+    cursor.executemany("""
+        INSERT INTO carbon_dashboard.regional_forecasts (region_id, interval_start, carbon_intensity)
+        VALUES (%s, %s, %s) ON CONFLICT (region_id, interval_start) DO NOTHING
+    """, missing)
+    return cursor.rowcount
+
+
 def write_database_snapshot(
-    snapshot, database_url, connect=None, schema_filename=DEFAULT_DATABASE_SCHEMA_FILE, initialize_schema=False
+    snapshot, database_url, connect=None, schema_filename=DEFAULT_DATABASE_SCHEMA_FILE,
+    initialize_schema=False, forecasts=None,
 ):
     """Atomically publish a complete snapshot to PostgreSQL/Supabase.
 
@@ -445,6 +600,7 @@ def write_database_snapshot(
                     cursor.execute(schema_sql)
                 cursor.executemany(insert_history, database_records)
                 cursor.executemany(upsert_current, database_records)
+                return insert_missing_forecasts(cursor, forecasts) if forecasts else 0
     except Exception as error:
         raise RuntimeError(f"Database snapshot write failed: {type(error).__name__}") from error
 
@@ -456,6 +612,7 @@ def main(
     regions_filename=DEFAULT_REGIONS_FILE,
     database_url=None,
     initialize_database_schema=False,
+    recover_history=False,
 ):
     """Collect a complete city snapshot and save it only when every city succeeds."""
     run_id = str(uuid4())
@@ -465,6 +622,9 @@ def main(
     all_data = []
     failed_cities = []
     database_published = False
+    recovered_intervals = 0
+    forecasts = {}
+    database_url = database_url or os.environ.get("DATABASE_URL")
 
     def finish(status, failure_stage=None):
         write_refresh_summary(summary_filename, run_id, latest_filename, {
@@ -476,6 +636,10 @@ def main(
             "collected_cities": len(all_data),
             "failed_cities": failed_cities,
             "national_fallback_cities": sum(row["carbon_source"] == "national_fallback" for row in all_data),
+            "portal_fallback_cities": sum(row.get("carbon_feed") == "neso_portal" for row in all_data),
+            "carbon_intervals_utc": sorted({row["carbon_datetime"] for row in all_data if row.get("carbon_datetime")}),
+            "recovered_region_intervals": recovered_intervals,
+            "portal_region_intervals_available": len(forecasts),
             "database_published": database_published,
         })
         return status == "success"
@@ -487,13 +651,14 @@ def main(
         return finish("failed", "configuration")
 
     expected_cities = len(regions)
+    if recover_history and not database_url:
+        logging.error("History recovery requires DATABASE_URL.")
+        return finish("failed", "configuration")
     try:
         api_key = get_owm_api_key()
     except RuntimeError as error:
         logging.error("Refresh summary: 0/%d cities collected; output unchanged. %s", expected_cities, error)
         return finish("failed", "authentication")
-    collected_at = datetime.now(timezone.utc).isoformat()
-
     with requests.Session() as session:
         try:
             validate_owm_api_key(session, api_key)
@@ -501,9 +666,19 @@ def main(
             logging.error("Refresh summary: 0/%d cities collected; output unchanged. %s", expected_cities, error)
             return finish("failed", "authentication")
 
+        collected_at = datetime.now(timezone.utc)
+        region_ids = {region_id for region_id, _ in regions}
+        carbon_by_region, forecasts = fetch_carbon_snapshot(session, region_ids, collected_at, recover_history)
+        if region_ids - carbon_by_region.keys():
+            failed_cities.extend(city for region_id, city in regions if region_id not in carbon_by_region)
+            logging.error("Missing recent carbon readings for %s. Keeping the last complete snapshot.", failed_cities)
+            return finish("failed", "carbon")
+
         for region_id, city_name in regions:
             try:
-                city_data = process_city_data(session, city_name, region_id, api_key, collected_at, run_id)
+                city_data = process_city_data(
+                    session, city_name, region_id, api_key, collected_at.isoformat(), run_id, carbon_by_region
+                )
                 if city_data:
                     all_data.append(city_data)
                 else:
@@ -521,13 +696,13 @@ def main(
         return finish("failed", "collection")
 
     snapshot = normalise_dataset(pd.DataFrame(all_data))
-    database_url = database_url or os.environ.get("DATABASE_URL")
     if database_url:
         try:
-            write_database_snapshot(
+            recovered_intervals = write_database_snapshot(
                 snapshot,
                 database_url,
                 initialize_schema=initialize_database_schema,
+                forecasts=forecasts if recover_history else None,
             )
             database_published = True
         except RuntimeError as error:
@@ -564,6 +739,10 @@ def parse_args():
         help="Apply supabase/schema.sql before writing (one-time database-admin action)",
     )
     parser.add_argument("--no-history", action="store_true", help="Write only the current snapshot")
+    parser.add_argument(
+        "--recover-history", action="store_true",
+        help="Fill missing regional carbon half-hours in PostgreSQL from the last 24 hours of NESO forecasts",
+    )
     parser.add_argument("--no-summary", action="store_true", help="Do not write the refresh status JSON")
     return parser.parse_args()
 
@@ -577,4 +756,5 @@ if __name__ == "__main__":
         arguments.regions_file,
         arguments.database_url,
         arguments.initialize_database_schema,
+        arguments.recover_history,
     ) is False)

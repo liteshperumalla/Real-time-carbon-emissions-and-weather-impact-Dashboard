@@ -1,6 +1,7 @@
 import json
 import os
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -10,6 +11,7 @@ import requests
 
 from updated import (
     extract_carbon_data,
+    fetch_carbon_snapshot,
     fetch_from_api,
     load_regions,
     main,
@@ -23,6 +25,55 @@ from updated import (
 
 
 class CarbonDataTests(unittest.TestCase):
+    def test_bulk_and_portal_share_an_interval_and_exclude_aggregates(self):
+        now = datetime(2026, 8, 24, 0, 13, tzinfo=timezone.utc)
+        bulk = {"data": [{"from": "2026-08-23T23:30Z", "regions": [
+            {"regionid": 5, "shortname": "Yorkshire", "intensity": {"forecast": 0, "index": "very low"}},
+            {"regionid": 15, "shortname": "England", "intensity": {"forecast": 120, "index": "low"}},
+        ]}]}
+        portal = {"success": True, "result": {"records": [
+            {"datetime": "2026-08-24T00:00:00", "London": 250},
+            {"datetime": "2026-08-23T23:30:00", "Yorkshire": 20, "London": 90},
+            {"datetime": "2026-08-23T23:00:00", "London": 80},
+        ]}}
+        with patch("updated.fetch_from_api", side_effect=[bulk, portal]) as fetch:
+            readings, forecasts = fetch_carbon_snapshot(None, {5, 13}, now, recover_history=True)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(len(json.loads(fetch.call_args.args[2]["filters"])["datetime"]), 48)
+        self.assertEqual(set(readings), {5, 13})
+        self.assertEqual(readings[5]["carbon_intensity"], 0)
+        self.assertEqual(readings[5]["carbon_feed"], "neso_bulk")
+        self.assertEqual(readings[13]["carbon_intensity"], 90)
+        self.assertEqual(readings[13]["carbon_feed"], "neso_portal")
+        self.assertEqual(readings[13]["carbon_value_type"], "forecast")
+        self.assertEqual(readings[13]["carbon_datetime"], readings[5]["carbon_datetime"])
+        self.assertEqual(len(forecasts), 3)
+
+    def test_portal_outage_uses_per_region_then_one_national_request(self):
+        now = datetime(2026, 8, 24, 0, 13, tzinfo=timezone.utc)
+        observation = {"from": "2026-08-23T23:30Z", "intensity": {"forecast": 30, "index": "low"}}
+        regional = {"data": [{"regionid": 5, "shortname": "Yorkshire", "data": [observation]}]}
+        with patch("updated.fetch_from_api", side_effect=[None, None, regional, None, None, {"data": [observation]}]) as fetch:
+            readings, forecasts = fetch_carbon_snapshot(None, {5, 6, 7}, now)
+        self.assertEqual(fetch.call_count, 6)
+        self.assertEqual(readings[5]["carbon_feed"], "neso_region")
+        self.assertEqual(readings[6]["carbon_feed"], "neso_national")
+        self.assertEqual(readings[7]["carbon_source"], "national_fallback")
+        self.assertEqual(forecasts, {})
+
+    def test_stale_future_and_invalid_forecasts_cannot_publish(self):
+        now = datetime(2026, 8, 24, 0, 13, tzinfo=timezone.utc)
+        stale = {"data": [{"from": "2026-08-23T23:00Z", "intensity": {"actual": 50, "index": "low"}}]}
+        portal = {"success": True, "result": {"records": [
+            {"datetime": "2026-08-24T00:30:00", "London": 100},
+            {"datetime": "2026-08-23T23:30:00", "London": -1},
+            {"datetime": "2026-08-23T23:00:00", "London": 80},
+        ]}}
+        with patch("updated.fetch_from_api", side_effect=[None, portal, None, stale]):
+            readings, forecasts = fetch_carbon_snapshot(None, {13}, now)
+        self.assertEqual(readings, {})
+        self.assertEqual(forecasts, {(13, now.replace(minute=0) - timedelta(hours=1)): 80})
+
     def test_extracts_nested_regional_response(self):
         response = {
             "data": [{
@@ -78,6 +129,8 @@ class CarbonDataTests(unittest.TestCase):
         with (
             patch("updated.fetch_current_weather", return_value=weather),
             patch("updated.fetch_air_pollution", return_value=air),
+            patch("updated.fetch_bulk_carbon", return_value={}),
+            patch("updated.fetch_portal_forecasts", return_value={}),
             patch("updated.fetch_regional_carbon_intensity", return_value=None),
             patch("updated.fetch_national_carbon_intensity", return_value=national),
         ):
@@ -234,9 +287,11 @@ class ConfigurationAndQualityTests(unittest.TestCase):
                 patch("updated.load_regions", return_value=[(5, "Leeds")]),
                 patch("updated.get_owm_api_key", return_value="test-key"),
                 patch("updated.validate_owm_api_key"),
+                patch("updated.fetch_carbon_snapshot", return_value=({5: {}}, {})),
                 patch("updated.process_city_data", return_value={"city": "Leeds", "carbon_source": "national_fallback"}),
                 patch("updated.time.sleep"),
-                patch("updated.write_database_snapshot", side_effect=RuntimeError("test") if database_failed else None),
+                patch("updated.write_database_snapshot", return_value=0,
+                      side_effect=RuntimeError("test") if database_failed else None),
             ):
                 latest = Path(directory) / "latest.csv"
                 summary = Path(directory) / "summary.json"
@@ -254,6 +309,25 @@ class ConfigurationAndQualityTests(unittest.TestCase):
                 self.assertEqual(report["failure_stage"], "database" if database_failed else None)
                 if database_failed:
                     self.assertEqual(latest.read_text(), "previous snapshot")
+
+
+    def test_total_carbon_outage_preserves_previous_snapshot(self):
+        with (
+            TemporaryDirectory() as directory,
+            patch("updated.get_owm_api_key", return_value="test-key"),
+            patch("updated.validate_owm_api_key"),
+            patch("updated.fetch_carbon_snapshot", return_value=({}, {})),
+            patch("updated.process_city_data") as collect,
+            patch("updated.write_database_snapshot") as publish,
+        ):
+            latest = Path(directory) / "latest.csv"
+            summary = Path(directory) / "summary.json"
+            latest.write_text("previous snapshot")
+            self.assertFalse(main(latest, None, summary, database_url="postgresql://example.invalid/postgres"))
+            self.assertEqual(json.loads(summary.read_text())["failure_stage"], "carbon")
+            self.assertEqual(latest.read_text(), "previous snapshot")
+            collect.assert_not_called()
+            publish.assert_not_called()
 
 
 class RequestLoggingTests(unittest.TestCase):

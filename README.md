@@ -21,8 +21,9 @@ flowchart LR
     Actions["GitHub Actions"] --> Collector["Python collector"]
     Weather["OpenWeatherMap"] --> Collector
     Carbon["NESO Carbon Intensity API"] --> Collector
+    Portal["NESO Data Portal forecasts"] --> Collector
     Collector --> Check{"Every city valid?"}
-    Check -->|Yes| DB["Supabase PostgreSQL<br/>Current snapshot + run history"]
+    Check -->|Yes| DB["Supabase PostgreSQL<br/>Current snapshot + history + recovered forecasts"]
     Check -->|Yes| CSV["Local CSV + status JSON"]
     Check -->|No| Keep["Record failure<br/>Retain the last good snapshot"]
     DB --> View["Read-only current and hourly views"]
@@ -35,12 +36,15 @@ Supabase stores one historical row per city and collection run and one current r
 
 - **Metric.** NESO electricity carbon intensity is expressed in grams of CO₂ per kilowatt-hour. Weather and air quality are city-level. Carbon intensity is grid-region-level when regional data is available. [NESO Carbon Intensity API](https://carbon-intensity.github.io/api-definitions/)
 - **Geography.** The [city mapping](regions.csv) records a representative outward postcode for each city and its NESO region ID. All 17 postcodes were checked against NESO’s lookup on December 13, 2026. The 17 cities cover 14 regions. Leeds and Sheffield share Yorkshire (5), Glasgow and Edinburgh share South Scotland (2), and Swansea and Cardiff share South Wales (7). [NESO postcode lookup](https://carbon-intensity.github.io/api-definitions/#get-regional-postcode-postcode)
-- **Source and value.** `carbon_source` identifies a regional value or national fallback. Schema 2.1 adds `carbon_value_type` to identify an API-reported actual or forecast. When the API supplies both, the collector uses actual for `carbon_intensity` and retains `carbon_forecast` for the same interval. Treat fallback values as national and count shared regional observations once in regional analysis.
+- **Source and value.** `carbon_source` identifies a regional value or national fallback. Schema 2.1 added `carbon_value_type` to distinguish an actual from a forecast. When the API supplies both, the collector uses the actual for `carbon_intensity` and retains `carbon_forecast` for the same interval. Schema 2.2 adds `carbon_feed` to identify the endpoint. Earlier records have a null feed.
+- **Collection order.** One [regional API request](https://carbon-intensity.github.io/api-definitions/#get-regional) serves all 17 cities (`neso_bulk`). For missing readings, the collector checks the [NESO Data Portal](https://www.neso.energy/data-portal/regional-carbon-intensity-forecast/regional_carbon_intensity_forecast) for a matching forecast (`neso_portal`), then the individual region (`neso_region`), then the national API (`neso_national`). The portal supplies intensity forecasts only, so its index and generation mix fields are empty. Both services depend on NESO and can share gaps.
 - **Historical comparability.** Pre-2.1 observations have no value-type label. Leeds, Glasgow, and Swansea previously used country-level aggregates, so use the corrected snapshots for historical comparisons involving those cities.
 
 ## Historical trends
 
-The read-only `carbon_dashboard.tableau_region_hourly` view provides one row per grid region and UTC hour. It keeps a single value per region and half-hour, prefers an API-reported actual when available, and otherwise uses the most recently collected value. National fallback and past country-level aggregates are excluded. Each hourly value is the average of the available half-hours. Coverage is visible as `observed_intervals` out of two and hours with zero observations have null intensity. The actual, forecast, and unclassified counts describe the values that contributed to each hour.
+The read-only `carbon_dashboard.tableau_region_hourly` view provides one row per grid region and UTC hour. It takes one value per region and half-hour, prioritizing actuals, then direct API forecasts, then portal forecasts. National fallback and past country-level aggregates are excluded. Each hourly value is the average of the available half-hours. Coverage is visible as `observed_intervals` out of two and hours with zero observations have null intensity. The actual, forecast, and unclassified counts describe the values that contributed to each hour. `portal_intervals` counts the half-hours supplied by the portal within `forecast_intervals`.
+
+Each hosted refresh checks the last 48 completed UTC half-hours for missing regional readings. It stores recovered forecasts in `carbon_dashboard.regional_forecasts`, keyed by region and half-hour. Weather and air quality reflect their original collection times. For the December 19–22, 2026 outage, the portal supplied 17 missing half-hours across all 14 regions. The 109 half-hours starting at 18:00 UTC on December 19 through 00:00 UTC on December 22 had no usable data from either feed.
 
 The Tableau view lets you select one grid region at a time. Blank periods indicate missing observations. An hour with one of its two half-hour readings has partial coverage, shown in the tooltip. [Open the regional history worksheet](https://10ax.online.tableau.com/#/site/liteshperumallaattableau/views/RealtimeCarbonEmissionsDashboard/Regionalcarbonintensityovertime)
 
@@ -48,7 +52,7 @@ The Tableau view lets you select one grid region at a time. Blank periods indica
 
 GitHub Actions runs Python and PostgreSQL tests on pull requests and pushes to `main`. Scheduled and manual refreshes run the same checks before writing to Supabase. Each collection attempt produces a credential-free JSON report with duration, city coverage, failure stage, fallback count, and database publication status. Actions displays the report and retains its JSON artifact for 14 days.
 
-The pipeline is scheduled every 30 minutes, at minutes 13 and 43 UTC. Run times can vary, so use the dashboard’s freshness banner to check the displayed snapshot. A verified December 16, 2026 scheduled run passed both test suites and published **17 of 17 cities** in **30.22 seconds** with zero national fallbacks. [Scheduled run and refresh report](https://github.com/liteshperumalla/Real-time-carbon-emissions-and-weather-impact-Dashboard/actions/runs/49942976809) · [All refresh runs](https://github.com/liteshperumalla/Real-time-carbon-emissions-and-weather-impact-Dashboard/actions/workflows/refresh-data.yml)
+The pipeline targets minutes 13 and 43 UTC. GitHub can delay or drop scheduled runs, so check the dashboard’s freshness banner for the last successful snapshot. If every carbon source fails for a region, the workflow retries once after 90 seconds and retains both reports. A complete refresh requires valid weather, air quality and recent carbon data for every city. [GitHub scheduling behavior](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule) · [All refresh runs](https://github.com/liteshperumalla/Real-time-carbon-emissions-and-weather-impact-Dashboard/actions/workflows/refresh-data.yml)
 
 ## Reproduce it
 
@@ -63,8 +67,10 @@ python updated.py
 
 The default local output is `weather_data.csv` (latest snapshot), `weather_history.csv` (run history), and `refresh_summary.json` (attempt status). The tests run without API keys. The optional `--no-history` flag disables local CSV history. Custom region files require `city` and `region_id` columns. The optional postcode column documents how each assignment was verified.
 
-For a hosted run, apply [`supabase/schema.sql`](supabase/schema.sql) with a database administrator account. Use an ingestion credential for the collector. Grant the read-only Tableau account schema usage and SELECT on `carbon_dashboard.tableau_current` and `carbon_dashboard.tableau_region_hourly`. Set `DATABASE_URL` with `sslmode=require`, and add `DATABASE_URL` and `OWM_API_KEY` as repository secrets when using GitHub Actions.
+For a hosted run, apply [`supabase/schema.sql`](supabase/schema.sql) with a database administrator account. Reapply it before enabling `--recover-history` on an existing database. The script grants the existing `carbon_ingestor` role SELECT and INSERT on the forecast table. Custom ingestion roles need equivalent grants and row-level security policies. Grant the read-only Tableau account schema usage and SELECT on `carbon_dashboard.tableau_current` and `carbon_dashboard.tableau_region_hourly`. Set `DATABASE_URL` with `sslmode=require`, and add `DATABASE_URL` and `OWM_API_KEY` as repository secrets when using GitHub Actions.
 
 The [original Tableau workbook](<Real time Carbon Emissions and Weather Impact Dashboard.twbx>) is the earlier project version, before the Supabase connection and regional history worksheet.
 
 Data sources are [OpenWeatherMap](https://openweathermap.org/api) for weather and air pollution and [NESO’s Carbon Intensity API](https://carbonintensity.org.uk/) for electricity carbon intensity and generation mix.
+
+Supported by National Energy SO Open Data. [NESO Open Licence](https://www.neso.energy/data-portal/neso-open-licence)

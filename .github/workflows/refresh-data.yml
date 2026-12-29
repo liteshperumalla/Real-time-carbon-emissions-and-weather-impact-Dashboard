@@ -62,7 +62,18 @@ jobs:
             echo "::error::The DATABASE_URL repository secret is required for a hosted refresh."
             exit 1
           fi
-          python updated.py --no-history --summary-file "$RUNNER_TEMP/refresh_summary.json"
+          report="$RUNNER_TEMP/refresh_summary.json"
+          if python updated.py --no-history --recover-history --summary-file "$report"; then
+            exit 0
+          fi
+          # Retry only a carbon outage. A failed write or a bad key needs a different fix.
+          if ! python -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["failure_stage"] != "carbon")' "$report"; then
+            exit 1
+          fi
+          mv "$report" "$RUNNER_TEMP/refresh_summary_first_attempt.json"
+          echo "::warning::No usable carbon data. Retrying collection in 90 seconds."
+          sleep 90
+          python updated.py --no-history --recover-history --summary-file "$report"
         env:
           OWM_API_KEY: ${{ secrets.OWM_API_KEY }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -78,6 +89,8 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
               summary.write("## Carbon and weather refresh\n\n")
               summary.write(f"- Trigger: {os.environ['GITHUB_EVENT_NAME']}\n")
+              if report_path.with_name("refresh_summary_first_attempt.json").is_file():
+                  summary.write("- Retried after a carbon data outage.\n")
               if report_path.is_file():
                   report = json.loads(report_path.read_text(encoding="utf-8"))
                   summary.write(f"- Status: {report['status']}\n")
@@ -85,6 +98,10 @@ jobs:
                   summary.write(f"- Duration: {report['duration_seconds']} s\n")
                   summary.write(f"- Cities collected: {report['collected_cities']}/{report['expected_cities']}\n")
                   summary.write(f"- National fallback cities: {report['national_fallback_cities']}\n")
+                  summary.write(f"- Portal fallback cities: {report['portal_fallback_cities']}\n")
+                  summary.write(f"- Carbon intervals (UTC): {', '.join(report['carbon_intervals_utc']) or 'none'}\n")
+                  summary.write(f"- Recovered regional half-hours: {report['recovered_region_intervals']}\n")
+                  summary.write(f"- Portal forecasts available: {report['portal_region_intervals_available']}\n")
                   summary.write(f"- Published to database: {report['database_published']}\n")
                   if report["failure_stage"]:
                       summary.write(f"- Failure stage: {report['failure_stage']}\n")
@@ -96,6 +113,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: refresh-summary
-          path: ${{ runner.temp }}/refresh_summary.json
+          path: ${{ runner.temp }}/refresh_summary*.json
           if-no-files-found: ignore
           retention-days: 14

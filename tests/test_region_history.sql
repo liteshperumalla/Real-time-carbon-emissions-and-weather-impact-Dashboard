@@ -44,4 +44,22 @@ BEGIN
 END
 $$;
 
+-- A portal forecast fills an empty slot. A direct API reading takes priority.
+INSERT INTO carbon_dashboard.regional_forecasts (region_id, interval_start, carbon_intensity)
+VALUES (5, '2026-01-01 10:00Z', 250), (5, '2026-01-01 10:30Z', 300),
+       (13, '2026-01-01 11:00Z', 66), (13, '2026-01-01 11:30Z', 84);
+
+DO $$
+BEGIN
+    ASSERT (SELECT carbon_intensity_gco2_per_kwh = 110 AND portal_intervals = 0
+            FROM carbon_dashboard.tableau_region_hourly
+            WHERE region_id = 5 AND hour_utc = timestamp '2026-01-01 10:00');
+    ASSERT (SELECT carbon_intensity_gco2_per_kwh = 75 AND portal_intervals = 2
+                   AND forecast_intervals = 2 AND actual_intervals = 0 AND observed_intervals = 2
+            FROM carbon_dashboard.tableau_region_hourly
+            WHERE region_id = 13 AND hour_utc = timestamp '2026-01-01 11:00');
+    ASSERT (SELECT count(*) FROM carbon_dashboard.current_city_conditions) = 0;
+END
+$$;
+
 ROLLBACK;

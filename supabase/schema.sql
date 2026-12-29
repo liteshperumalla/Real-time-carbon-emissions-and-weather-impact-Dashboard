@@ -18,6 +18,36 @@ CREATE TABLE IF NOT EXISTS carbon_dashboard.current_city_conditions (
     payload jsonb NOT NULL
 );
 
+-- Store recovered carbon forecasts separately from city weather observations.
+CREATE TABLE IF NOT EXISTS carbon_dashboard.regional_forecasts (
+    region_id integer NOT NULL CHECK (region_id BETWEEN 1 AND 14),
+    interval_start timestamptz NOT NULL CHECK (
+        interval_start = date_bin(interval '30 minutes', interval_start, timestamptz '2000-01-01 00:00:00+00')
+    ),
+    carbon_intensity double precision NOT NULL CHECK (carbon_intensity BETWEEN 0 AND 2000),
+    recovered_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (region_id, interval_start),
+    CHECK (interval_start + interval '30 minutes' <= recovered_at)
+);
+
+ALTER TABLE carbon_dashboard.regional_forecasts ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON carbon_dashboard.regional_forecasts FROM PUBLIC;
+
+-- The hosted collector can fill missing intervals, but cannot edit earlier forecasts.
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'carbon_ingestor') THEN
+        GRANT SELECT, INSERT ON carbon_dashboard.regional_forecasts TO carbon_ingestor;
+        DROP POLICY IF EXISTS read_forecasts ON carbon_dashboard.regional_forecasts;
+        CREATE POLICY read_forecasts ON carbon_dashboard.regional_forecasts
+            FOR SELECT TO carbon_ingestor USING (true);
+        DROP POLICY IF EXISTS insert_forecasts ON carbon_dashboard.regional_forecasts;
+        CREATE POLICY insert_forecasts ON carbon_dashboard.regional_forecasts
+            FOR INSERT TO carbon_ingestor WITH CHECK (true);
+    END IF;
+END
+$$;
+
 CREATE OR REPLACE VIEW carbon_dashboard.tableau_current AS
 SELECT
     city,
@@ -56,7 +86,8 @@ SELECT
     payload ->> 'weather_source' AS weather_source,
     payload ->> 'air_quality_source' AS air_quality_source,
     payload ->> 'carbon_source' AS carbon_source,
-    payload ->> 'carbon_value_type' AS carbon_value_type
+    payload ->> 'carbon_value_type' AS carbon_value_type,
+    payload ->> 'carbon_feed' AS carbon_feed
 FROM carbon_dashboard.current_city_conditions;
 
 CREATE OR REPLACE VIEW carbon_dashboard.tableau_region_hourly AS
@@ -77,7 +108,8 @@ regional_readings AS (
         COALESCE(payload ->> 'carbon_value_type', 'unclassified') AS value_type,
         data_collected_at,
         collection_run_id,
-        city
+        city,
+        COALESCE(payload ->> 'carbon_feed' = 'neso_portal', false) AS from_portal
     FROM carbon_dashboard.city_observations
     WHERE payload ->> 'carbon_source' = 'regional'
       AND payload ->> 'data_quality_status' = 'valid'
@@ -85,12 +117,16 @@ regional_readings AS (
                                      '10', '11', '12', '13', '14')
       AND NULLIF(payload ->> 'carbon_datetime', '') IS NOT NULL
       AND NULLIF(payload ->> 'carbon_intensity', '') IS NOT NULL
+    UNION ALL
+    SELECT region_id, interval_start AT TIME ZONE 'UTC', carbon_intensity, 'forecast',
+           recovered_at, NULL::uuid, NULL::text, true
+    FROM carbon_dashboard.regional_forecasts
 ),
 deduplicated AS (
     SELECT DISTINCT ON (region_id, interval_utc)
-        region_id, interval_utc, carbon_intensity, value_type
+        region_id, interval_utc, carbon_intensity, value_type, from_portal
     FROM regional_readings
-    ORDER BY region_id, interval_utc, (value_type = 'actual') DESC,
+    ORDER BY region_id, interval_utc, (value_type = 'actual') DESC, from_portal,
              data_collected_at DESC, collection_run_id DESC, city
 ),
 hourly AS (
@@ -101,7 +137,8 @@ hourly AS (
         count(*)::integer AS observed_intervals,
         (count(*) FILTER (WHERE value_type = 'actual'))::integer AS actual_intervals,
         (count(*) FILTER (WHERE value_type = 'forecast'))::integer AS forecast_intervals,
-        (count(*) FILTER (WHERE value_type NOT IN ('actual', 'forecast')))::integer AS unclassified_intervals
+        (count(*) FILTER (WHERE value_type NOT IN ('actual', 'forecast')))::integer AS unclassified_intervals,
+        (count(*) FILTER (WHERE from_portal))::integer AS portal_intervals
     FROM deduplicated
     GROUP BY 1, 2
 ),
@@ -118,7 +155,8 @@ SELECT
     2 AS expected_intervals,
     COALESCE(hourly.actual_intervals, 0) AS actual_intervals,
     COALESCE(hourly.forecast_intervals, 0) AS forecast_intervals,
-    COALESCE(hourly.unclassified_intervals, 0) AS unclassified_intervals
+    COALESCE(hourly.unclassified_intervals, 0) AS unclassified_intervals,
+    COALESCE(hourly.portal_intervals, 0) AS portal_intervals
 FROM bounds
 CROSS JOIN LATERAL generate_series(bounds.first_hour, bounds.last_hour, interval '1 hour') AS hours(hour_utc)
 CROSS JOIN regions
