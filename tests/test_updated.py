@@ -12,6 +12,7 @@ import requests
 from updated import (
     extract_carbon_data,
     fetch_carbon_snapshot,
+    fetch_history_forecasts,
     fetch_from_api,
     load_regions,
     main,
@@ -25,6 +26,22 @@ from updated import (
 
 
 class CarbonDataTests(unittest.TestCase):
+    def test_weekly_recovery_requests_exact_completed_slots_once(self):
+        now = datetime(2026, 12, 30, 17, 13, tzinfo=timezone.utc)
+        with patch("updated.fetch_from_api", return_value=None) as fetch:
+            fetch_history_forecasts(None, {7}, now, 7)
+        batches = [json.loads(call.args[2]["filters"])["datetime"] for call in fetch.call_args_list]
+        self.assertEqual([len(batch) for batch in batches], [48] * 7)
+        expected = {datetime(2026, 12, 30, 17) - timedelta(minutes=30 * i) for i in range(1, 337)}
+        self.assertEqual({datetime.fromisoformat(t) for batch in batches for t in batch}, expected)
+
+    def test_recovery_rejects_unbounded_window_before_network_access(self):
+        with patch("updated.fetch_from_api") as fetch:
+            for days in (0, 8):
+                with self.assertRaises(ValueError):
+                    fetch_history_forecasts(None, {7}, datetime.now(timezone.utc), days)
+            fetch.assert_not_called()
+
     def test_bulk_and_portal_share_an_interval_and_exclude_aggregates(self):
         now = datetime(2026, 8, 24, 0, 13, tzinfo=timezone.utc)
         bulk = {"data": [{"from": "2026-08-23T23:30Z", "regions": [

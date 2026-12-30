@@ -5,6 +5,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      recovery_days:
+        description: Days of regional carbon history to check
+        type: choice
+        options: ["1", "2", "3", "4", "5", "6", "7"]
+        default: "1"
   schedule:
     - cron: "13,43 * * * *"
 
@@ -63,7 +69,7 @@ jobs:
             exit 1
           fi
           report="$RUNNER_TEMP/refresh_summary.json"
-          if python updated.py --no-history --recover-history --summary-file "$report"; then
+          if python updated.py --no-history --recover-history --recovery-days "$RECOVERY_DAYS" --summary-file "$report"; then
             exit 0
           fi
           # Retry only a carbon outage. A failed write or a bad key needs a different fix.
@@ -73,8 +79,9 @@ jobs:
           mv "$report" "$RUNNER_TEMP/refresh_summary_first_attempt.json"
           echo "::warning::No usable carbon data. Retrying collection in 90 seconds."
           sleep 90
-          python updated.py --no-history --recover-history --summary-file "$report"
+          python updated.py --no-history --recover-history --recovery-days "$RECOVERY_DAYS" --summary-file "$report"
         env:
+          RECOVERY_DAYS: ${{ inputs.recovery_days || '1' }}
           OWM_API_KEY: ${{ secrets.OWM_API_KEY }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
       - name: Report refresh metrics
@@ -101,6 +108,7 @@ jobs:
                   summary.write(f"- Portal fallback cities: {report['portal_fallback_cities']}\n")
                   summary.write(f"- Carbon intervals (UTC): {', '.join(report['carbon_intervals_utc']) or 'none'}\n")
                   summary.write(f"- Recovered regional half-hours: {report['recovered_region_intervals']}\n")
+                  summary.write(f"- Recovery window: {report['recovery_days']} day(s)\n")
                   summary.write(f"- Portal forecasts available: {report['portal_region_intervals_available']}\n")
                   summary.write(f"- Published to database: {report['database_published']}\n")
                   if report["failure_stage"]:

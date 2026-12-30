@@ -29,6 +29,7 @@ PORTAL_REGIONS = {
 }
 HALF_HOUR = timedelta(minutes=30)
 RECOVERY_INTERVALS = 48
+MAX_RECOVERY_DAYS = 7
 DEFAULT_LATEST_FILE = "weather_data.csv"
 DEFAULT_HISTORY_FILE = "weather_history.csv"
 DEFAULT_SUMMARY_FILE = "refresh_summary.json"
@@ -256,13 +257,26 @@ def fetch_portal_forecasts(session, region_ids, now, intervals):
     return forecasts
 
 
-def fetch_carbon_snapshot(session, region_ids, now, recover_history=False):
+def fetch_history_forecasts(session, region_ids, now, days):
+    """Request up to a week in daily batches, preserving the portal's 48-slot limit."""
+    if not 1 <= days <= MAX_RECOVERY_DAYS:
+        raise ValueError("History recovery must cover 1 to 7 days.")
+    forecasts = {}
+    for offset in range(days):
+        end = now - timedelta(days=offset)
+        forecasts.update(fetch_portal_forecasts(session, region_ids, end, RECOVERY_INTERVALS))
+    return forecasts
+
+
+def fetch_carbon_snapshot(session, region_ids, now, recover_history=False, recovery_days=1):
     """Resolve each region once, sharing both successes and failures across cities."""
     readings = fetch_bulk_carbon(session, region_ids, now)
     missing = region_ids - readings.keys()
     forecasts = {}
-    if missing or recover_history:
-        forecasts = fetch_portal_forecasts(session, region_ids, now, RECOVERY_INTERVALS if recover_history else 2)
+    if recover_history:
+        forecasts = fetch_history_forecasts(session, region_ids, now, recovery_days)
+    elif missing:
+        forecasts = fetch_portal_forecasts(session, region_ids, now, 2)
 
     # Match the bulk interval when only some regions are missing.
     if readings:
@@ -613,6 +627,7 @@ def main(
     database_url=None,
     initialize_database_schema=False,
     recover_history=False,
+    recovery_days=1,
 ):
     """Collect a complete city snapshot and save it only when every city succeeds."""
     run_id = str(uuid4())
@@ -639,6 +654,7 @@ def main(
             "portal_fallback_cities": sum(row.get("carbon_feed") == "neso_portal" for row in all_data),
             "carbon_intervals_utc": sorted({row["carbon_datetime"] for row in all_data if row.get("carbon_datetime")}),
             "recovered_region_intervals": recovered_intervals,
+            "recovery_days": recovery_days if recover_history else 0,
             "portal_region_intervals_available": len(forecasts),
             "database_published": database_published,
         })
@@ -651,6 +667,9 @@ def main(
         return finish("failed", "configuration")
 
     expected_cities = len(regions)
+    if not 1 <= recovery_days <= MAX_RECOVERY_DAYS or (recovery_days > 1 and not recover_history):
+        logging.error("A recovery window of 2 to 7 days requires --recover-history.")
+        return finish("failed", "configuration")
     if recover_history and not database_url:
         logging.error("History recovery requires DATABASE_URL.")
         return finish("failed", "configuration")
@@ -668,7 +687,9 @@ def main(
 
         collected_at = datetime.now(timezone.utc)
         region_ids = {region_id for region_id, _ in regions}
-        carbon_by_region, forecasts = fetch_carbon_snapshot(session, region_ids, collected_at, recover_history)
+        carbon_by_region, forecasts = fetch_carbon_snapshot(
+            session, region_ids, collected_at, recover_history, recovery_days
+        )
         if region_ids - carbon_by_region.keys():
             failed_cities.extend(city for region_id, city in regions if region_id not in carbon_by_region)
             logging.error("Missing recent carbon readings for %s. Keeping the last complete snapshot.", failed_cities)
@@ -741,7 +762,11 @@ def parse_args():
     parser.add_argument("--no-history", action="store_true", help="Write only the current snapshot")
     parser.add_argument(
         "--recover-history", action="store_true",
-        help="Fill missing regional carbon half-hours in PostgreSQL from the last 24 hours of NESO forecasts",
+        help="Fill missing regional carbon half-hours in PostgreSQL from archived NESO forecasts",
+    )
+    parser.add_argument(
+        "--recovery-days", type=int, choices=range(1, MAX_RECOVERY_DAYS + 1), default=1,
+        help="Number of days to check with --recover-history (default: 1)",
     )
     parser.add_argument("--no-summary", action="store_true", help="Do not write the refresh status JSON")
     return parser.parse_args()
@@ -757,4 +782,5 @@ if __name__ == "__main__":
         arguments.database_url,
         arguments.initialize_database_schema,
         arguments.recover_history,
+        arguments.recovery_days,
     ) is False)
