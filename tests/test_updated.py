@@ -10,10 +10,14 @@ import pandas as pd
 import requests
 
 from updated import (
+    CI_BASE_URL,
+    OWM_BASE_URL,
+    CollectionSession,
     extract_carbon_data,
     fetch_carbon_snapshot,
     fetch_history_forecasts,
     fetch_from_api,
+    fetch_current_weather,
     load_regions,
     main,
     normalise_database_records,
@@ -252,13 +256,42 @@ class ConfigurationAndQualityTests(unittest.TestCase):
     def test_default_regions_configuration_is_valid(self):
         regions = load_regions()
 
-        self.assertEqual(len(regions), 17)
+        self.assertEqual(len(regions), 30)
         self.assertEqual(regions[0], (1, "Inverness"))
         self.assertEqual({region for region, _ in regions}, set(range(1, 15)))
         by_city = {city: region for region, city in regions}
         self.assertEqual(by_city["Leeds"], by_city["Sheffield"])
         self.assertEqual(by_city["Glasgow"], by_city["Edinburgh"])
         self.assertEqual(by_city["Swansea"], by_city["Cardiff"])
+        self.assertEqual(by_city["York"], 4)
+        self.assertEqual(by_city["Hull"], 5)
+        self.assertEqual(by_city["Wrexham"], 6)
+
+    def test_planner_uses_the_same_city_mapping_as_the_collector(self):
+        page = Path(__file__).resolve().parents[1] / "docs" / "index.html"
+        region_data = page.read_text(encoding="utf-8").split("const regions = ", 1)[1].split(";", 1)[0]
+        planner = [(region, city) for region, _, cities in json.loads(region_data) for city in cities]
+        self.assertCountEqual(planner, load_regions())
+
+    def test_city_coordinates_are_optional_but_must_be_valid_pairs(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "regions.csv"
+            path.write_text("region_id,city\n5,Leeds\n")
+            self.assertEqual(load_regions(path, include_coordinates=True), [(5, "Leeds", None)])
+            for columns, values in (("latitude", "53"), ("latitude,longitude", "53,"), ("latitude,longitude", "91,0")):
+                with self.subTest(values=values):
+                    path.write_text(f"region_id,city,{columns}\n5,Leeds,{values}\n")
+                    with self.assertRaisesRegex(RuntimeError, "latitude|coordinates"):
+                        load_regions(path)
+
+    def test_weather_uses_coordinates_for_configured_cities_and_names_for_legacy_files(self):
+        with patch("updated.fetch_from_api") as fetch:
+            fetch_current_weather(None, "York", "test-key", (53.95862, -1.08262))
+            self.assertEqual(fetch.call_args.args[2], {
+                "lat": 53.95862, "lon": -1.08262, "units": "metric", "appid": "test-key",
+            })
+            fetch_current_weather(None, "York", "test-key")
+            self.assertEqual(fetch.call_args.args[2]["q"], "York,GB")
 
     def test_rejects_aggregate_region_and_duplicate_city(self):
         for rows, message in (
@@ -301,12 +334,11 @@ class ConfigurationAndQualityTests(unittest.TestCase):
             with (
                 self.subTest(database_failed=database_failed),
                 TemporaryDirectory() as directory,
-                patch("updated.load_regions", return_value=[(5, "Leeds")]),
+                patch("updated.load_regions", return_value=[(5, "Leeds", None)]),
                 patch("updated.get_owm_api_key", return_value="test-key"),
                 patch("updated.validate_owm_api_key"),
                 patch("updated.fetch_carbon_snapshot", return_value=({5: {}}, {})),
                 patch("updated.process_city_data", return_value={"city": "Leeds", "carbon_source": "national_fallback"}),
-                patch("updated.time.sleep"),
                 patch("updated.write_database_snapshot", return_value=0,
                       side_effect=RuntimeError("test") if database_failed else None),
             ):
@@ -369,6 +401,38 @@ class RequestLoggingTests(unittest.TestCase):
 
 
 class ApiRetryTests(unittest.TestCase):
+    def test_weather_pacing_includes_retries_and_excludes_carbon(self):
+        clock = [0.0]
+        calls = []
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        def send(url, **kwargs):
+            calls.append((url, clock[0]))
+            response = requests.Response()
+            response.status_code = 503 if len(calls) == 1 else 200
+            response._content = b"{}"
+            return response
+
+        with (
+            patch("updated.time.monotonic", side_effect=lambda: clock[0]),
+            patch("updated.time.sleep", side_effect=advance),
+            patch("requests.Session.get", side_effect=send),
+            CollectionSession() as session,
+            self.assertLogs(level="WARNING"),
+        ):
+            fetch_from_api(session, f"{OWM_BASE_URL}/weather", sleep=advance)
+            session.get(f"{CI_BASE_URL}/regional")
+            for _ in range(59):
+                session.get(f"{OWM_BASE_URL}/air_pollution")
+
+        weather_times = [when for url, when in calls if url.startswith(OWM_BASE_URL)]
+        self.assertEqual(len(weather_times), 61)
+        self.assertEqual(calls[2][1], weather_times[1])
+        self.assertGreaterEqual(weather_times[-1] - weather_times[0], 60)
+        self.assertTrue(all(b - a >= 1 for a, b in zip(weather_times, weather_times[1:])))
+
     def test_retries_transient_failure_with_exponential_backoff(self):
         class UnavailableResponse:
             status_code = 503

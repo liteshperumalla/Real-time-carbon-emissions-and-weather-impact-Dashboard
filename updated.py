@@ -37,6 +37,7 @@ DEFAULT_REGIONS_FILE = Path(__file__).with_name("regions.csv")
 DEFAULT_DATABASE_SCHEMA_FILE = Path(__file__).with_name("supabase") / "schema.sql"
 SCHEMA_VERSION = "2.2"
 MAX_API_ATTEMPTS = 3
+OWM_REQUEST_SPACING = 1.1
 RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 
 GENERATION_FUELS = ("biomass", "coal", "imports", "gas", "nuclear", "other", "hydro", "solar", "wind")
@@ -59,7 +60,7 @@ def get_owm_api_key():
     return api_key
 
 
-def load_regions(filename=DEFAULT_REGIONS_FILE):
+def load_regions(filename=DEFAULT_REGIONS_FILE, *, include_coordinates=False):
     """Load and validate the configurable city-to-carbon-region mapping."""
     try:
         regions = pd.read_csv(filename, dtype={"region_id": "Int64", "city": "string"})
@@ -77,7 +78,37 @@ def load_regions(filename=DEFAULT_REGIONS_FILE):
     if regions["city"].str.casefold().duplicated().any():
         raise RuntimeError("Regions configuration contains duplicate cities.")
 
-    return [(int(row.region_id), str(row.city)) for row in regions.itertuples(index=False)]
+    coordinates = {}
+    fields = {"latitude", "longitude"}
+    if fields.intersection(regions.columns):
+        if not fields.issubset(regions.columns):
+            raise RuntimeError("Provide both latitude and longitude for each city.")
+        lat = pd.to_numeric(regions["latitude"], errors="coerce")
+        lon = pd.to_numeric(regions["longitude"], errors="coerce")
+        if not (lat.between(-90, 90) & lon.between(-180, 180)).all():
+            raise RuntimeError("Regions configuration contains invalid coordinates.")
+        coordinates = dict(zip(regions["city"], zip(lat, lon)))
+
+    mapping = [(int(row.region_id), str(row.city)) for row in regions.itertuples(index=False)]
+    if include_coordinates:
+        return [(region, city, coordinates.get(city)) for region, city in mapping]
+    return mapping
+
+
+class CollectionSession(requests.Session):
+    """Space every OpenWeatherMap request, including authentication and retries."""
+
+    def __init__(self):
+        super().__init__()
+        self.next_weather_request = 0.0
+
+    def get(self, url, **kwargs):
+        if url.startswith(f"{OWM_BASE_URL}/"):
+            delay = self.next_weather_request - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            self.next_weather_request = time.monotonic() + OWM_REQUEST_SPACING
+        return super().get(url, **kwargs)
 
 
 def fetch_from_api(session, url, params=None, max_attempts=MAX_API_ATTEMPTS, backoff_seconds=1, sleep=time.sleep):
@@ -112,17 +143,22 @@ def fetch_from_api(session, url, params=None, max_attempts=MAX_API_ATTEMPTS, bac
             return None
 
 
-def fetch_current_weather(session, city, api_key):
+def fetch_current_weather(session, city, api_key, coordinates=None):
+    params = {"appid": api_key, "units": "metric"}
+    if coordinates is None:
+        params["q"] = f"{city},GB"
+    else:
+        params["lat"], params["lon"] = coordinates
     return fetch_from_api(
         session,
         f"{OWM_BASE_URL}/weather",
-        {"q": f"{city},GB", "appid": api_key, "units": "metric"},
+        params,
     )
 
 
-def validate_owm_api_key(session, api_key):
+def validate_owm_api_key(session, api_key, city="London", coordinates=None):
     """Confirm OpenWeatherMap access once before starting a full refresh."""
-    if not fetch_current_weather(session, "London", api_key):
+    if not fetch_current_weather(session, city, api_key, coordinates):
         raise RuntimeError("OpenWeatherMap authentication or connectivity check failed; refresh cancelled.")
 
 
@@ -376,13 +412,15 @@ def validate_city_record(record):
     return errors
 
 
-def process_city_data(session, city, region_id, api_key, collected_at, run_id, carbon_by_region=None):
+def process_city_data(session, city, region_id, api_key, collected_at, run_id, carbon_by_region=None, coordinates=None):
     """Fetch and combine data for a single city."""
-    weather_info = extract_weather_data(fetch_current_weather(session, city, api_key), city)
+    weather_info = extract_weather_data(fetch_current_weather(session, city, api_key, coordinates), city)
     if not weather_info:
         logging.warning("Weather data unavailable for %s; skipping city.", city)
         return None
 
+    if coordinates is not None:
+        weather_info["latitude"], weather_info["longitude"] = coordinates
     air_pollution_data = fetch_air_pollution(session, weather_info["latitude"], weather_info["longitude"], api_key)
     if isinstance(air_pollution_data, dict) and air_pollution_data.get("list"):
         air_sample = air_pollution_data["list"][0]
@@ -661,7 +699,7 @@ def main(
         return status == "success"
 
     try:
-        regions = load_regions(regions_filename)
+        regions = load_regions(regions_filename, include_coordinates=True)
     except RuntimeError as error:
         logging.error("Refresh summary: regions configuration failed; output unchanged. %s", error)
         return finish("failed", "configuration")
@@ -678,27 +716,29 @@ def main(
     except RuntimeError as error:
         logging.error("Refresh summary: 0/%d cities collected; output unchanged. %s", expected_cities, error)
         return finish("failed", "authentication")
-    with requests.Session() as session:
+    with CollectionSession() as session:
         try:
-            validate_owm_api_key(session, api_key)
+            _, first_city, first_coordinates = regions[0]
+            validate_owm_api_key(session, api_key, first_city, first_coordinates)
         except RuntimeError as error:
             logging.error("Refresh summary: 0/%d cities collected; output unchanged. %s", expected_cities, error)
             return finish("failed", "authentication")
 
         collected_at = datetime.now(timezone.utc)
-        region_ids = {region_id for region_id, _ in regions}
+        region_ids = {region_id for region_id, _, _ in regions}
         carbon_by_region, forecasts = fetch_carbon_snapshot(
             session, region_ids, collected_at, recover_history, recovery_days
         )
         if region_ids - carbon_by_region.keys():
-            failed_cities.extend(city for region_id, city in regions if region_id not in carbon_by_region)
+            failed_cities.extend(city for region_id, city, _ in regions if region_id not in carbon_by_region)
             logging.error("Missing recent carbon readings for %s. Keeping the last complete snapshot.", failed_cities)
             return finish("failed", "carbon")
 
-        for region_id, city_name in regions:
+        for region_id, city_name, coordinates in regions:
             try:
                 city_data = process_city_data(
-                    session, city_name, region_id, api_key, collected_at.isoformat(), run_id, carbon_by_region
+                    session, city_name, region_id, api_key, collected_at.isoformat(), run_id,
+                    carbon_by_region, coordinates,
                 )
                 if city_data:
                     all_data.append(city_data)
@@ -707,7 +747,6 @@ def main(
             except Exception:
                 logging.exception("Unexpected error while collecting %s", city_name)
                 failed_cities.append(city_name)
-            time.sleep(1)
 
     if failed_cities:
         logging.error(
