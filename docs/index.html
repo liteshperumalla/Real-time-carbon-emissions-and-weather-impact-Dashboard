@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Carbon planner | UK Carbon &amp; Weather</title>
+<style>
+:root{--ink:#152c35;--muted:#526970;--green:#006655;--line:#d7e2df;--mist:#e4f4ee;--base:#f4f7f6;--blue:#638395}
+*{box-sizing:border-box}
+body{margin:0;background:var(--base);color:var(--ink);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1040px;margin:0 auto;padding:28px 28px 40px}
+header,.between,.legend,.key{display:flex;align-items:center;gap:12px}
+header,.between{justify-content:space-between;flex-wrap:wrap}
+header{border-bottom:1px solid var(--line);padding-bottom:16px}
+.brand{font-weight:700;letter-spacing:-.025em}
+button,select,input{font:inherit;color:inherit;border:1px solid #aabdbd;border-radius:8px;background:#fff;min-height:42px;padding:8px 12px;width:100%}
+button,select{cursor:pointer}
+button{width:auto;font-size:14px;color:var(--green);font-weight:650;border-color:#88b6ac}
+button:hover{background:var(--mist)}
+button:disabled{opacity:.6;cursor:wait}
+:focus-visible{outline:3px solid #2c77c5;outline-offset:3px}
+h1,h2,p{margin:0}
+h1{font-size:clamp(28px,4vw,40px);letter-spacing:-.045em;line-height:1.12;margin:25px 0 8px}
+h2{font-size:19px;letter-spacing:-.02em}
+small,.sub,footer,.note{font-size:14px;color:var(--muted)}
+#status{font-size:14px;color:var(--muted);margin:10px 0 0}
+#status.error{color:#9c401a}
+.controls{display:grid;grid-template-columns:1.45fr .9fr 1fr 1.15fr;gap:14px;margin:22px 0 18px}
+label{font-size:14px;font-weight:600;display:block}
+label>*{display:block;margin-top:5px;font-weight:500;font-size:16px}
+.panel{background:#fff;border:1px solid var(--line);border-radius:15px;overflow:hidden}
+.results{display:grid;grid-template-columns:1.2fr 1fr;gap:0}
+.results>div{padding:22px 24px}
+.best{background:var(--mist);color:var(--green)}
+.best h2{color:var(--green)}
+.time{font-size:clamp(20px,2.35vw,26px);letter-spacing:-.04em;font-weight:700;margin-top:9px}
+.value{font-size:16px;margin-top:2px}
+.delta{background:#fff;display:flex;align-items:baseline;gap:8px 14px;flex-wrap:wrap;border-top:1px solid var(--line);padding:14px 24px}
+#saved{font-size:22px;font-weight:700;color:var(--green);letter-spacing:-.03em}
+.chart{padding:22px 24px;margin-top:18px}
+.legend{flex-wrap:wrap;gap:14px;font-size:13px;color:var(--muted)}
+.key{gap:6px}
+.key[hidden]{display:none}
+.key:before{content:"";height:10px;width:10px;background:var(--blue);border-radius:2px}
+.key.pick:before{background:var(--green)}
+.plot{display:grid;grid-template-columns:40px minmax(0,1fr);grid-template-rows:172px auto;gap:6px 10px;margin:24px 0 12px}
+#scale{display:flex;justify-content:space-between;flex-direction:column;text-align:right;color:var(--muted);font-size:12px;line-height:1}
+#bars{display:grid;gap:3px;align-items:end;position:relative;isolation:isolate}
+.gridline{position:absolute;left:0;right:0;height:1px;background:var(--line);z-index:-1}
+.bar{height:100%;position:relative;background:transparent;border:0;padding:0;border-radius:0;min-height:0}
+.bar i{position:absolute;left:0;bottom:0;width:100%;min-height:2px;background:var(--blue);border-radius:3px 3px 0 0}
+.bar.bestSlot i{background:var(--green)}
+.bar.late i{background:#c8d1d2}
+.key.late:before{background:#c8d1d2}
+.bar:hover,.bar:focus-visible{background:#dbeae6}
+#times{grid-column:2;display:flex;justify-content:space-between;color:var(--muted);font-size:12px}
+#point{min-height:22px;font-size:14px;font-weight:600;color:var(--ink)}
+footer{margin-top:18px;display:grid;gap:7px}
+a{color:var(--green);text-underline-offset:3px}
+.history{padding:22px 24px;margin-top:18px}
+.history h2{margin-bottom:4px}
+.history table{border-collapse:collapse;width:100%;margin:12px 0;font-size:14px}
+.history th,.history td{text-align:left;padding:10px 0;border-bottom:1px solid var(--line)}
+.history thead{color:var(--muted)}
+.history td:last-child,.history th:last-child{text-align:right}
+.history tbody th{font-weight:500}
+.history .track{display:block;width:100%;max-width:340px;background:var(--base);height:10px;border-radius:4px;overflow:hidden}
+.history .track i{display:block;height:100%;background:var(--blue)}
+.history .graph{width:40%;padding-right:18px}
+.history .summary{margin:10px 0;font-size:15px}
+.controls label{min-width:0}
+@media(max-width:880px){
+ .controls{grid-template-columns:1fr 1fr}
+}
+@media(max-width:690px){
+ main{padding:16px 14px 24px}
+ header{gap:8px}
+ .brand{font-size:15px}
+ button{padding:6px 10px;font-size:13px}
+ .controls{grid-template-columns:1fr 1fr;gap:12px;margin:16px 0}
+ .controls label:first-child,.controls label:last-child{grid-column:span 2}
+ .history{padding:16px}
+ .history table{font-size:13px}
+ .history .graph{display:none}
+ .results{grid-template-columns:1fr}
+ .results>div,.delta,.chart{padding:16px}
+ .delta{gap:4px 10px}
+ #bars{gap:1px}
+ .plot{grid-template-columns:30px 1fr;grid-template-rows:132px auto;gap:6px}
+ .time{font-size:21px}
+ .legend{gap:8px}
+ #times span:nth-child(even){display:none}
+}
+</style>
+</head>
+<body>
+<main>
+<header><div class="brand">UK Carbon &amp; Weather</div><button id="refresh" type="button">Update forecast</button></header>
+<h1>When should I run a task?</h1>
+<p class="sub">Find the lowest-carbon time to use electricity before your deadline, up to 24 hours ahead.</p>
+<p id="status" role="status"></p>
+<div class="controls">
+<label>City and grid region<select id="city"></select></label>
+<label>Task duration<select id="duration"></select></label>
+<label>Total electricity (kWh)<input id="energy" type="number" min="0.1" max="100000" step="any" value="2" inputmode="decimal"></label>
+<label>Finish by (UTC)<select id="deadline"></select></label>
+</div>
+<section class="panel" aria-live="polite" aria-atomic="true">
+<div class="results">
+<div class="best"><h2>Lowest-carbon window</h2><p class="time" id="bestTime"></p><p class="value" id="bestValue"></p></div>
+<div><h2>First available window</h2><p class="time" id="firstTime"></p><p class="value" id="firstValue"></p></div>
+</div>
+<div class="delta"><strong id="saved"></strong><span class="note" id="description"></span></div>
+</section>
+<section class="panel chart">
+<div class="between"><h2 id="region"></h2><div class="legend"><span class="key pick">Lowest window</span><span class="key">Other half-hours</span><span class="key late" id="lateKey" hidden>After deadline</span></div></div>
+<p class="sub" id="horizon"></p>
+<div class="plot">
+<div id="scale" aria-hidden="true"></div>
+<div id="bars" role="group" aria-label="Forecast by half-hour, in grams of carbon dioxide per kilowatt-hour"></div>
+<div id="times" aria-hidden="true"></div>
+</div>
+<p id="point" aria-live="polite"></p>
+</section>
+<section class="panel history" aria-labelledby="historyTitle">
+<h2 id="historyTitle"></h2>
+<p class="sub" id="historyPeriod"></p>
+<p class="summary" id="coverage"></p>
+<table aria-labelledby="historyTitle">
+<thead><tr><th scope="col">Day (UTC)</th><th scope="col" class="graph" aria-hidden="true"></th><th scope="col">Mean gCO₂/kWh</th><th scope="col">Full hours</th></tr></thead>
+<tbody id="historyRows"></tbody>
+</table>
+<p class="note">Each daily mean uses hours with both half-hour readings. This saved week shows forecasts from the project’s history. Updating the planner fetches a new forecast from NESO.</p>
+</section>
+<footer>
+<p><a href="https://github.com/liteshperumalla/Real-time-carbon-emissions-and-weather-impact-Dashboard">Project and methodology</a> · <a href="https://10ax.online.tableau.com/#/site/liteshperumallaattableau/views/RealtimeCarbonEmissionsDashboard/Realtime_Carbon_Emissions">Tableau dashboard (sign-in required)</a></p>
+<p>Estimates assume constant power. Each window averages consecutive half-hour forecasts. Ties use the earliest start. The forecast can change before the task runs.</p>
+<p>Supported by National Energy SO Open Data. <a href="https://www.neso.energy/data-portal/neso-open-licence">Open licence</a> · <a href="https://carbon-intensity.github.io/api-definitions/#get-regional-intensity-from-fw48h">Regional forecast API</a></p>
+</footer>
+</main>
+<script>
+"use strict";
+const regions = [[1,"North Scotland",["Inverness"]],[2,"South Scotland",["Edinburgh","Glasgow"]],[3,"North West England",["Manchester"]],[4,"North East England",["Newcastle upon Tyne"]],[5,"Yorkshire",["Sheffield","Leeds"]],[6,"North Wales & Merseyside",["Liverpool"]],[7,"South Wales",["Cardiff","Swansea"]],[8,"West Midlands",["Birmingham"]],[9,"East Midlands",["Nottingham"]],[10,"East England",["Cambridge"]],[11,"South West England",["Bristol"]],[12,"South England",["Southampton"]],[13,"London",["London"]],[14,"South East England",["Brighton"]]];
+let forecast = {"asOf":"2026-12-30T17:12:15.016251+00:00","slots":[["2026-12-30T17:30Z",0,0,39,0,41,31,326,56,134,134,296,149,159,179],["2026-12-30T18:00Z",0,0,43,0,42,31,325,58,132,127,269,146,159,184],["2026-12-30T18:30Z",0,0,36,0,44,32,322,50,114,106,314,153,154,186],["2026-12-30T19:00Z",0,0,31,0,44,32,328,51,99,102,320,151,153,187],["2026-12-30T19:30Z",0,0,17,0,43,24,319,37,103,91,322,144,147,185],["2026-12-30T20:00Z",0,0,7,0,44,23,308,26,108,102,321,135,152,187],["2026-12-30T20:30Z",0,0,6,0,43,23,286,24,102,96,314,133,149,187],["2026-12-30T21:00Z",0,0,4,0,43,20,316,32,106,102,312,133,153,192],["2026-12-30T21:30Z",0,0,6,0,43,20,302,28,107,99,312,134,153,195],["2026-12-30T22:00Z",0,0,16,0,44,20,307,44,125,112,310,140,159,202],["2026-12-30T22:30Z",0,0,14,0,46,20,296,43,134,102,310,148,157,204],["2026-12-30T23:00Z",0,0,25,0,49,26,279,43,128,89,307,149,152,205],["2026-12-30T23:30Z",0,0,25,0,47,19,285,46,127,79,295,149,147,219],["2026-12-31T00:00Z",0,0,25,0,61,21,262,41,144,87,278,156,146,209],["2026-12-31T00:30Z",0,0,25,0,64,22,258,41,150,94,275,160,148,213],["2026-12-31T01:00Z",0,0,25,0,62,23,247,40,149,91,280,161,146,211],["2026-12-31T01:30Z",0,0,23,0,59,20,245,37,148,100,280,162,149,210],["2026-12-31T02:00Z",0,0,13,0,70,18,252,35,145,103,280,163,156,224],["2026-12-31T02:30Z",0,0,14,0,76,23,259,40,140,100,284,159,154,223],["2026-12-31T03:00Z",0,0,14,0,74,22,262,42,146,102,280,155,154,221],["2026-12-31T03:30Z",0,0,11,0,79,21,253,38,148,100,273,142,148,213],["2026-12-31T04:00Z",0,0,10,0,80,22,249,35,147,100,271,141,146,210],["2026-12-31T04:30Z",0,0,10,0,80,22,249,34,142,97,274,139,143,207],["2026-12-31T05:00Z",0,0,10,0,78,22,252,32,140,95,274,131,141,208],["2026-12-31T05:30Z",0,0,10,0,76,24,245,30,141,98,269,131,146,214],["2026-12-31T06:00Z",0,0,9,0,74,23,247,31,141,97,263,131,145,214],["2026-12-31T06:30Z",0,0,8,0,73,23,239,28,138,100,261,133,145,211],["2026-12-31T07:00Z",0,0,9,0,69,23,236,27,135,99,264,130,144,210],["2026-12-31T07:30Z",0,0,8,0,68,24,229,27,135,88,267,132,137,202],["2026-12-31T08:00Z",0,0,9,0,67,22,225,26,132,84,263,133,135,201],["2026-12-31T08:30Z",0,0,9,0,66,20,225,24,124,84,265,128,134,200],["2026-12-31T09:00Z",0,0,8,0,66,23,218,26,124,92,264,129,139,202],["2026-12-31T09:30Z",0,0,9,0,64,23,199,25,120,93,243,125,138,198],["2026-12-31T10:00Z",0,0,9,0,63,22,149,26,118,95,225,121,137,193],["2026-12-31T10:30Z",0,0,9,0,62,22,149,26,116,96,197,117,137,192],["2026-12-31T11:00Z",0,0,9,0,62,21,140,25,115,91,149,111,136,193],["2026-12-31T11:30Z",0,0,9,0,60,20,139,23,111,80,138,107,130,191],["2026-12-31T12:00Z",0,0,9,0,61,20,135,23,108,87,146,102,133,190],["2026-12-31T12:30Z",0,0,9,0,60,18,138,23,106,91,141,101,132,187],["2026-12-31T13:00Z",0,0,8,0,59,30,144,26,106,92,148,101,130,182],["2026-12-31T13:30Z",0,0,7,0,59,28,109,24,95,92,153,100,131,186],["2026-12-31T14:00Z",0,0,7,0,59,30,100,25,94,89,164,100,130,186],["2026-12-31T14:30Z",0,0,7,0,55,31,115,25,95,81,178,99,126,185],["2026-12-31T15:00Z",0,0,6,0,54,30,118,25,95,78,192,101,125,183],["2026-12-31T15:30Z",0,0,6,0,53,41,120,30,101,77,207,105,127,188],["2026-12-31T16:00Z",0,0,5,0,55,41,119,31,102,84,223,108,130,189],["2026-12-31T16:30Z",0,0,7,0,56,41,120,33,109,88,240,112,134,195],["2026-12-31T17:00Z",0,0,8,0,56,41,131,34,112,85,234,113,132,190]]};
+// Daily means from tableau_region_hourly, 24–30 December 2026 UTC.
+// All 24 hours per day were complete, with two forecast readings in each hour.
+const historyByRegion = {
+  1: {portal: 307, means: [0, 0, 0, 0, 0, 0, 0]},
+  2: {portal: 307, means: [0, 0, 0.04, 1.69, 0.08, 0, 0]},
+  3: {portal: 307, means: [9.77, 10.94, 5.46, 3.35, 9.46, 5.46, 4.96]},
+  4: {portal: 307, means: [0, 0, 0.02, 0.88, 0.04, 0, 0]},
+  5: {portal: 307, means: [29.88, 21.81, 12.33, 18.25, 35.35, 21.38, 14.52]},
+  6: {portal: 307, means: [6.81, 6.71, 21.27, 21.77, 29.6, 14.75, 13.35]},
+  7: {portal: 307, means: [164.35, 97.54, 93.23, 179.15, 199.13, 104.21, 173.27]},
+  8: {portal: 307, means: [12.69, 13.71, 14.4, 14.5, 25.25, 12.46, 12.33]},
+  9: {portal: 307, means: [61.54, 56.04, 46.94, 59.48, 70.48, 56.58, 66.27]},
+  10: {portal: 307, means: [50.81, 44.44, 30.42, 32.88, 35.63, 47.73, 71.6]},
+  11: {portal: 307, means: [269.56, 292.48, 247.17, 180.46, 267.46, 182.38, 243.88]},
+  12: {portal: 307, means: [72.77, 90.94, 74.46, 65.85, 83.73, 70.15, 85.13]},
+  13: {portal: 307, means: [70.77, 69, 58.27, 68.35, 83.69, 84.17, 107.46]},
+  14: {portal: 307, means: [98.75, 93, 105.81, 130.31, 143.08, 138.46, 145.02]}
+};
+const el = id => document.getElementById(id);
+const interval = 1800000;
+const fmt = n => n.toLocaleString("en-GB",{maximumFractionDigits:2});
+const time = t => new Date(t).toISOString().slice(11,16);
+const day = t => new Date(t).toLocaleDateString("en-GB",{timeZone:"UTC",day:"numeric",month:"short"});
+const date = t => day(t)+" "+new Date(t).getUTCFullYear();
+const start = i => Date.parse(forecast.slots[0][0]) + interval*i;
+function windowLabel(i,count){
+  const a=start(i), b=start(i+count);
+  return day(a)+", "+time(a)+"–"+(day(a)===day(b)?"":day(b)+", ")+time(b)+" UTC";
+}
+const cities=regions.flatMap(([id,name,names])=>names.map(city=>[city,id,name]));
+for(const [city,id,name] of cities.sort((a,b)=>a[0].localeCompare(b[0]))){
+  el("city").add(new Option(city+" · "+name,city,city==="Cardiff",city==="Cardiff"));
+}
+for(const n of [1,2,3,4,6,8,12,16]){
+  const label=n===1?"30 minutes":n===2?"1 hour":n/2+" hours";
+  el("duration").add(new Option(label,n,n===4,n===4));
+}
+function setDeadlines(previous=Number(el("deadline").value)){
+  const select=el("deadline");
+  const duration=Number(el("duration").value);
+  const last=forecast.slots.length;
+  const selected=Math.min(last,Math.max(duration,previous||last));
+  select.replaceChildren();
+  for(let i=duration;i<=last;i++){
+    const end=start(i);
+    const label=day(end)+", "+time(end);
+    select.add(new Option(label,i,false,i===selected));
+  }
+}
+function plan(values,count,deadline){
+  let first, best=Infinity, index=0;
+  for(let i=0;i+count<=deadline;i++){
+    const average=values.slice(i,i+count).reduce((sum,x)=>sum+x,0)/count;
+    if(i===0)first=average;
+    if(average<best){
+      best=average;
+      index=i;
+    }
+  }
+  return {first,best,index};
+}
+function render(){
+  const id=cities.find(c=>c[0]===el("city").value)[1], count=Number(el("duration").value);
+  const deadline=Number(el("deadline").value);
+  const kwh=el("energy").valueAsNumber;
+  const valid=el("energy").validity.valid && Number.isFinite(kwh);
+  const values=forecast.slots.map(row=>row[id]);
+  const {first,best,index}=plan(values,count,deadline);
+  const diff=first-best;
+  el("bestTime").textContent=windowLabel(index,count);
+  el("firstTime").textContent=windowLabel(0,count);
+  for(const [name,value] of [["best",best],["first",first]]){
+    el(name+"Value").textContent=fmt(value)+" gCO₂/kWh"+(valid?" · "+fmt(value*kwh)+" g CO₂":"");
+  }
+  el("saved").textContent=valid?(diff>0?fmt(diff*kwh)+" g CO₂ less":"No forecast saving"):"Enter a valid energy amount";
+  el("description").textContent=valid?(diff>0?fmt(100*diff/first)+"% below the first window for "+fmt(kwh)+" kWh":"The first window already has the lowest forecast intensity."):"Use 0.1 to 100,000 kWh.";
+  el("region").textContent=regions.find(r=>r[0]===id)[1]+" · gCO₂/kWh";
+  const last=values.length;
+  el("lateKey").hidden=deadline===last;
+  el("horizon").textContent=date(start(0))+", "+time(start(0))+" to "+date(start(last))+", "+time(start(last))+" UTC";
+  const max=Math.max(20,Math.ceil(Math.max(...values)/20)*20);
+  el("bars").replaceChildren();
+  el("bars").style.gridTemplateColumns="repeat("+last+",1fr)";
+  el("scale").replaceChildren();
+  el("times").replaceChildren();
+  for(let j=0;j<=4;j++){
+    const label=document.createElement("span");
+    label.textContent=max*(4-j)/4;
+    el("scale").append(label);
+    const line=document.createElement("div");
+    line.className="gridline";
+    line.style.top=j*25+"%";
+    el("bars").append(line);
+  }
+  for(let j=0;j<=8;j++){
+    const tick=document.createElement("span");
+    tick.textContent=time(start(Math.round(j*last/8)));
+    el("times").append(tick);
+  }
+  values.forEach((v,i)=>{
+    const bar=document.createElement("button"), fill=document.createElement("i");
+    bar.type="button";
+    const selected=i>=index && i<index+count;
+    bar.className="bar"+(selected?" bestSlot":i>=deadline?" late":"");
+    fill.style.height=100*v/max+"%";
+    bar.append(fill);
+    const label=windowLabel(i,1)+" · "+fmt(v)+" gCO₂/kWh";
+    bar.setAttribute("aria-label",label+(selected?", lowest window":i>=deadline?", after deadline":""));
+    const show=()=>{el("point").textContent=label};
+    bar.onpointerenter=bar.onfocus=bar.onclick=show;
+    bar.tabIndex=i===index?0:-1;
+    bar.onkeydown=ev=>{
+      if(!["ArrowLeft","ArrowRight"].includes(ev.key))return;
+      ev.preventDefault();
+      const next=ev.key==="ArrowLeft"?bar.previousElementSibling:bar.nextElementSibling;
+      if(next?.classList.contains("bar")){bar.tabIndex=-1;next.tabIndex=0;next.focus()}
+    };
+    el("bars").append(bar);
+  });
+  el("point").textContent="Select a bar for its half-hour forecast.";
+}
+function renderHistory(){
+  const [,id,name]=cities.find(c=>c[0]===el("city").value);
+  const {portal,means}=historyByRegion[id];
+  const total=means.length*48;
+  el("historyTitle").textContent=name+" · Forecast history";
+  el("historyPeriod").textContent="24–30 December 2026 · Saved data";
+  el("coverage").textContent=total+" of "+total+" half-hours available. "+(total-portal)+" from the Carbon Intensity API and "+portal+" from the NESO Data Portal.";
+  const rows=el("historyRows");
+  rows.replaceChildren();
+  const peak=Math.max(1,...means);
+  means.forEach((mean,i)=>{
+    const row=rows.insertRow();
+    const label=document.createElement("th");
+    label.scope="row";
+    label.textContent=(i+24)+" Dec";
+    row.append(label);
+    const graph=row.insertCell();
+    graph.className="graph";
+    graph.setAttribute("aria-hidden","true");
+    const track=document.createElement("span");
+    track.className="track";
+    const bar=document.createElement("i");
+    bar.style.width=100*mean/peak+"%";
+    track.append(bar);
+    graph.append(track);
+    row.insertCell().textContent=fmt(mean);
+    row.insertCell().textContent="24 / 24";
+  });
+}
+function showTime(source){
+  const checked=Date.parse(forecast.asOf);
+  el("status").className="";
+  el("status").textContent=source+" · Retrieved "+date(checked)+", "+time(checked)+" UTC";
+}
+el("refresh").onclick=async()=>{
+  const button=el("refresh");
+  button.disabled=true;
+  el("status").textContent="Requesting a fresh forecast…";
+  const now=Date.now();
+  const first=Math.ceil(now/interval)*interval;
+  const stamp=new Date(first).toISOString().slice(0,16)+"Z";
+  try{
+    const response=await fetch("https://api.carbonintensity.org.uk/regional/intensity/"+stamp+"/fw48h",
+      {cache:"no-store",signal:AbortSignal.timeout(15000)});
+    if(!response.ok) throw Error("API error");
+    const {data}=await response.json();
+    const byTime=new Map(data.map(slot=>[Date.parse(slot.from),slot]));
+    const slots=[];
+    for(let i=0;i<48;i++){
+      const t=first+i*interval, slot=byTime.get(t);
+      if(!slot||Date.parse(slot.to)!==t+interval)break;
+      const vals=regions.map(([id])=>slot.regions.find(r=>r.regionid===id)?.intensity?.forecast);
+      if(!vals.every(v=>Number.isFinite(v)&&v>=0&&v<=2000))break;
+      slots.push([slot.from,...vals]);
+    }
+    if(slots.length<Number(el("duration").value))throw Error("Forecast too short");
+    const previousEnd=start(Number(el("deadline").value));
+    const keepDeadline=Number(el("deadline").value)<forecast.slots.length && previousEnd>first;
+    const deadline=keepDeadline ? (previousEnd-first)/interval : slots.length;
+    forecast={asOf:new Date().toISOString(),slots};
+    for(const option of el("duration").options)option.disabled=Number(option.value)>slots.length;
+    setDeadlines(deadline);
+    const changed=keepDeadline && Number(el("deadline").value)!==deadline;
+    showTime("Updated NESO forecast · "+fmt(slots.length/2)+" hours available"+(changed?" · Check the adjusted deadline":""));
+    render();
+  }catch{
+    showTime("Update unavailable. Showing the previous forecast");
+    el("status").className="error";
+  }finally{button.disabled=false}
+};
+el("city").onchange=()=>{render();renderHistory()};
+el("deadline").onchange=render;
+el("duration").onchange=()=>{setDeadlines();render()};
+el("energy").oninput=render;
+showTime("Saved example · Select Update forecast for current dates");
+setDeadlines();
+render();
+renderHistory();
+</script>
+</body>
+</html>

@@ -2,6 +2,10 @@
 
 Compare local weather and air quality with electricity carbon intensity across **17 cities and 14 grid regions** in Great Britain. A Python collector joins data from two public APIs, validates each city, and publishes complete snapshots to Supabase for a live Tableau Cloud dashboard.
 
+**[Try the carbon planner](https://liteshperumalla.github.io/Real-time-carbon-emissions-and-weather-impact-Dashboard/)** · No Tableau login required. Choose a city, task duration, electricity use and finish time. The planner compares the first available start with the lowest forecast intensity before your deadline. Select **Update forecast** to fetch up to 24 hours of regional forecasts directly from NESO. The example and the seven-day history are saved snapshots. [Forecast API](https://carbon-intensity.github.io/api-definitions/#get-regional-intensity-from-fw48h)
+
+In the saved Cardiff example, a two-hour, 2 kWh task would produce an estimated **650.5 g CO₂** at the first start or **221 g CO₂** in the lowest-carbon window. With a four-hour deadline, the estimated savings fall from **429.5 g to 36 g**. The calculation assumes constant power and uses the average intensity across consecutive half-hours.
+
 ![Tableau dashboard overview showing the freshness banner, regional carbon intensity map, ranked city temperatures, and the carbon intensity versus temperature scatterplot](docs/dashboard-preview.jpg)
 
 *Dashboard snapshot from December 16, 2026.*
@@ -44,7 +48,11 @@ Supabase stores one historical row per city and collection run and one current r
 
 The read-only `carbon_dashboard.tableau_region_hourly` view provides one row per grid region and UTC hour. It takes one value per region and half-hour, prioritizing actuals, then direct API forecasts, then portal forecasts. National fallback and past country-level aggregates are excluded. Each hourly value is the average of the available half-hours. Coverage is visible as `observed_intervals` out of two and hours with zero observations have null intensity. The actual, forecast, and unclassified counts describe the values that contributed to each hour. `portal_intervals` counts the half-hours supplied by the portal within `forecast_intervals`.
 
-Each hosted refresh checks the last 48 completed UTC half-hours for missing regional readings. It stores recovered forecasts in `carbon_dashboard.regional_forecasts`, keyed by region and half-hour. Weather and air quality reflect their original collection times. For the December 19–22, 2026 outage, the portal supplied 17 missing half-hours across all 14 regions. The 109 half-hours starting at 18:00 UTC on December 19 through 00:00 UTC on December 22 had no usable data from either feed.
+Scheduled refreshes check the last 48 completed UTC half-hours for missing regional readings. For a longer gap, select **Run workflow** in GitHub Actions and choose up to seven days of history. The collector stores recovered forecasts in `carbon_dashboard.regional_forecasts`, keyed by region and half-hour. Weather and air quality reflect their original collection times.
+
+On December 30, 2026, a seven-day recovery filled **3,192 missing region half-hours**. The hourly view then had **4,704 of 4,704** readings across 14 regions. All were forecasts. The planner shows daily means and source counts for the seven full UTC days from December 24 through 30. [Recovery run](https://github.com/liteshperumalla/Real-time-carbon-emissions-and-weather-impact-Dashboard/actions/runs/52800470572)
+
+For the December 19–22, 2026 outage, the portal supplied 17 missing half-hours across all 14 regions. The 109 half-hours starting at 18:00 UTC on December 19 through 00:00 UTC on December 22 had no usable data from either feed.
 
 The Tableau view lets you select one grid region at a time. Blank periods indicate missing observations. An hour with one of its two half-hour readings has partial coverage, shown in the tooltip. [Open the regional history worksheet](https://10ax.online.tableau.com/#/site/liteshperumallaattableau/views/RealtimeCarbonEmissionsDashboard/Regionalcarbonintensityovertime)
 
@@ -66,6 +74,8 @@ python updated.py
 ```
 
 The default local output is `weather_data.csv` (latest snapshot), `weather_history.csv` (run history), and `refresh_summary.json` (attempt status). The tests run without API keys. The optional `--no-history` flag disables local CSV history. Custom region files require `city` and `region_id` columns. The optional postcode column documents how each assignment was verified.
+
+Open [the planner](docs/index.html) locally in a browser to try the saved example. For a hosted refresh with a seven-day recovery, run `python updated.py --no-history --recover-history --recovery-days 7` with the database connection configured below.
 
 For a hosted run, apply [`supabase/schema.sql`](supabase/schema.sql) with a database administrator account. Reapply it before enabling `--recover-history` on an existing database. The script grants the existing `carbon_ingestor` role SELECT and INSERT on the forecast table. Custom ingestion roles need equivalent grants and row-level security policies. Grant the read-only Tableau account schema usage and SELECT on `carbon_dashboard.tableau_current` and `carbon_dashboard.tableau_region_hourly`. Set `DATABASE_URL` with `sslmode=require`, and add `DATABASE_URL` and `OWM_API_KEY` as repository secrets when using GitHub Actions.
 
